@@ -148,12 +148,21 @@ def stroke(ob, brush, points, radius, strength=None, pressure=1.0, symmetry=None
         ob.select_set(True)
         if ob.mode != 'SCULPT':
             bpy.ops.object.mode_set(mode='SCULPT')
+            # Tells Claude Guard this Sculpt Mode is Claude's own, not the user sculpting.
+            bpy.app.driver_namespace["claude_owns_mode"] = True
 
         ts = bpy.context.scene.tool_settings
         old_brush = ts.sculpt.brush.name if ts.sculpt.brush else None
-        br = activate_brush(brush)
         try:
-            ups = getattr(ts, "unified_paint_settings", None) or \
+            br = activate_brush(brush)
+        except Exception:
+            # An unknown brush name must not leave the user's Blender stuck in Sculpt Mode.
+            if restore and old_mode != 'SCULPT':
+                bpy.ops.object.mode_set(mode=old_mode)
+                bpy.app.driver_namespace.pop("claude_owns_mode", None)
+            raise
+        try:
+            ups =getattr(ts, "unified_paint_settings", None) or \
                 getattr(ts.sculpt, "unified_paint_settings", None)
             for owner in (ups, br):
                 saved.set(owner, "use_locked_size", 'SCENE')
@@ -199,6 +208,7 @@ def stroke(ob, brush, points, radius, strength=None, pressure=1.0, symmetry=None
                         pass
                 if old_mode != 'SCULPT':
                     bpy.ops.object.mode_set(mode=old_mode)
+                    bpy.app.driver_namespace.pop("claude_owns_mode", None)
                 if old_active is not ob and old_active is not None:
                     try:
                         view_layer.objects.active = old_active

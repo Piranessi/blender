@@ -31,10 +31,26 @@ _API = "https://api.openverse.org/v1/images/"
 _AGENT = "bl_claude-reference/1.0"
 
 
+_MAX = 8 * 1024 * 1024
+
+
 def _get(url, timeout=20):
+    if not url.startswith("https://"):
+        raise ValueError("only https sources are fetched")
     req = urllib.request.Request(url, headers={"User-Agent": _AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        data = r.read(_MAX + 1)
+    if len(data) > _MAX:
+        raise ValueError("response larger than 8 MB, not kept")
+    return data
+
+
+def _image(url):
+    """Fetch something that must be a JPEG or PNG; anything else is refused, not saved."""
+    data = _get(url)
+    if not (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a JPEG or PNG, refused")
+    return data
 
 
 def find(query, n=8, licenses="cc0,pdm"):
@@ -46,8 +62,19 @@ def find(query, n=8, licenses="cc0,pdm"):
         out.append(dict(i=i, title=(r.get("title") or "")[:80], author=r.get("creator") or "",
                         licence=("%s %s" % (r.get("license", ""), r.get("license_version") or "")).strip(),
                         page=r.get("foreign_landing_url") or "", thumb=r.get("thumbnail") or r.get("url"),
+                        direct=r.get("url") or "",
                         size=(r.get("width"), r.get("height")), source=r.get("source") or "", query=query))
     return out
+
+
+def _photo(item):
+    """The preview if the service can make one, else the original file."""
+    try:
+        return _image(item["thumb"])
+    except Exception:
+        if item.get("direct") and item["direct"] != item["thumb"]:
+            return _image(item["direct"])
+        raise
 
 
 def _slug(text):
@@ -58,7 +85,7 @@ def fetch(item, folder=None):
     """Save one candidate's preview-size photo, with a .json note of where it came from."""
     folder = folder or FOLDER
     os.makedirs(folder, exist_ok=True)
-    data = _get(item["thumb"])
+    data = _photo(item)
     ext = ".png" if data[:4] == b"\x89PNG" else ".jpg"
     base = os.path.join(folder, "%s-%s" % (_slug(item["query"]), _slug(item["title"])))
     with open(base + ext, "wb") as f:
@@ -78,14 +105,19 @@ def sheet(found, size=200, columns=4):
     rows = []
     try:
         paths = []
-        for item in found:
-            data = _get(item["thumb"])
-            p = os.path.join(tmp, "%d%s" % (item["i"], ".png" if data[:4] == b"\x89PNG" else ".jpg"))
-            with open(p, "wb") as f:
-                f.write(data)
-            paths.append(p)
-        loop.set_reference(paths)
-        panels = loop._ref_panels(size)
+        blank = np.full((size, size, 4), 0.08, np.float32)
+        blank[..., 3] = 1.0
+        panels = []
+        for item in found:               # A photo that cannot be fetched keeps its slot, shown blank.
+            try:
+                data = _photo(item)
+                p = os.path.join(tmp, "%d%s" % (item["i"], ".png" if data[:4] == b"\x89PNG" else ".jpg"))
+                with open(p, "wb") as f:
+                    f.write(data)
+                loop.set_reference([p])
+                panels += loop._ref_panels(size)
+            except Exception:
+                panels.append(blank)
     finally:
         loop._refs[:] = keep
     blank = np.full((size, size, 4), 0.08, np.float32)

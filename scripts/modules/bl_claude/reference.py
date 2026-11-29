@@ -59,12 +59,20 @@ def find(query, n=8, licenses="cc0,pdm"):
         {"q": query, "license": licenses, "page_size": n, "mature": "false"})
     out = []
     for i, r in enumerate(json.loads(_get(url)).get("results", [])):
-        out.append(dict(i=i, title=(r.get("title") or "")[:80], author=r.get("creator") or "",
+        out.append(_Found(i=i, id=r.get("id") or "", title=(r.get("title") or "")[:80], author=r.get("creator") or "",
                         licence=("%s %s" % (r.get("license", ""), r.get("license_version") or "")).strip(),
                         page=r.get("foreign_landing_url") or "", thumb=r.get("thumbnail") or r.get("url"),
                         direct=r.get("url") or "",
                         size=(r.get("width"), r.get("height")), source=r.get("source") or "", query=query))
     return out
+
+
+class _Found(dict):
+    """A candidate photo. Prints as one short line; the full details are still in the dict."""
+
+    def __repr__(self):
+        return "#%d %s | %s | %s | %sx%s" % (self["i"], self["title"][:40], self["author"][:20],
+                                             self["licence"], self["size"][0], self["size"][1])
 
 
 def _photo(item):
@@ -87,7 +95,9 @@ def fetch(item, folder=None):
     os.makedirs(folder, exist_ok=True)
     data = _photo(item)
     ext = ".png" if data[:4] == b"\x89PNG" else ".jpg"
-    base = os.path.join(folder, "%s-%s" % (_slug(item["query"]), _slug(item["title"])))
+    # The photo's own id is in the name: two photos with the same title must not share a file.
+    base = os.path.join(folder, "%s-%s-%s" % (_slug(item["query"]), _slug(item["title"]),
+                                              _slug(item.get("id") or str(item["i"]))[:8]))
     with open(base + ext, "wb") as f:
         f.write(data)
     with open(base + ".json", "w") as f:

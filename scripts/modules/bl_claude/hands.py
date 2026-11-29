@@ -264,17 +264,23 @@ def path(ob, points, n=40, relax=4):
 
 def flow(ob, brush="Draw", region=None, direction=(0.0, 1.0, -0.5), away_from=None, count=400,
          length=0.024, radius=0.003, strength=0.3, steps=8, jitter=0.25, seed=0, symmetry=None,
-         invert=False):
+         invert=False, coverage=None):
     """Many short strokes that follow a direction over the surface: fur, feathers, wrinkles, scales.
 
-    One call lays `count` strokes starting at random places in `region` (a recipe part name, or
-    None for everywhere). Each runs `length` metres along `direction` (a world vector), or away
+    One call lays `count` strokes starting at random places in `region` (a recipe part name, a
+    list of names for one continuous coat across several parts, or None for everywhere). Each runs `length` metres along `direction` (a world vector), or away
     from the point `away_from`, bending with the surface and fading out. Judge it with one glance.
 
     The defaults give soft fur tufts on an animal about 12 cm long (400 strokes covers one part;
     use region=None and a higher count for the whole body). Scale length and radius with the
     animal. Shorter and finer (length 0.01, radius 0.0015) suits a face; brush "Draw Sharp"
-    gives wiry hair; invert=True cuts grooves for wrinkles or feather barbs.
+    gives wiry hair; invert=True cuts grooves for wrinkles or feather barbs. Which of soft and
+    wiry reads as fur depends on the animal: put both on a loop.sheet and pick by eye.
+
+    coverage= sets the stroke count from the region's size instead of `count`: 1.0 means the
+    strokes together would paint the region once, 3 is a normal coat, 6 is dense. To layer a
+    second pass without stripes, change `seed`. Strokes thinner than about 1.5x the mesh's
+    voxel size leave no mark.
     """
     ob = _object(ob)
     me = ob.data
@@ -284,14 +290,13 @@ def flow(ob, brush="Draw", region=None, direction=(0.0, 1.0, -0.5), away_from=No
     co = co.reshape(-1, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3]
     w = np.ones(len(co))
     if region is not None:
-        attr = me.attributes.get("R_" + region) or me.attributes.get(region)
-        if attr is None:
-            raise KeyError("no region %r on %s" % (region, ob.name))
-        wf = np.empty(len(co), np.float32)
-        attr.data.foreach_get("value", wf)
-        w = np.clip(wf.astype(np.float64), 0.0, 1.0)
+        from . import loop
+        w = np.clip(loop._weights(ob, region).astype(np.float64), 0.0, 1.0)
     if w.sum() <= 0:
         raise ValueError("region is empty")
+    if coverage is not None:
+        area = sum(p.area for p in me.polygons) * float(w.sum()) / len(co)
+        count = int(min(max(coverage * area / (length * 2.0 * radius), 20), 4000))
     rng = np.random.default_rng(seed)
     starts = rng.choice(len(co), size=count, p=w / w.sum())
     mw = ob.matrix_world

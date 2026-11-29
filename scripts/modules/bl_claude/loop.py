@@ -5,14 +5,16 @@ bl_claude.loop: act, glance, keep or undo.
 The way a person sculpts: use one big tool, look, decide. Each call hands back a small
 picture (a PNG path to read), not numbers to reason about.
 
-    review(ob)                      -> inspection sheet: all sides plus a close-up of every part
+    review(ob)                      -> inspection sheet: all sides plus a labelled close-up of every part
+    parts(ob)                       -> the part names you can pass as focus= or region=
     glance(ob)                      -> picture of the object as it is
     attempt(ob, action, label)      -> runs action(ob); picture = before | after | close-up
     keep() / undo()                 -> decide about the last attempt
     sheet(ob, {"a": fn, "b": fn})   -> picture = base | a | b ...; then pick("a") or pick(None)
 
-Seeing detail: every call takes focus= (a point, or the name of a recipe part such as "head")
-and radius=, which frames the picture on that spot instead of the whole object.
+Seeing detail: every call takes focus= (a point, one of parts(ob), or a list of them) and
+radius=, which frames the picture on that spot instead of the whole object. With focus=,
+attempt() shows before and after both zoomed there.
 
 Reference photos: set_reference([paths]) once, and every picture starts with the reference(s)
 on the left, so each glance is a comparison. Several references are fine (mixing animals).
@@ -31,7 +33,8 @@ import gpu
 import numpy as np
 from mathutils import Matrix, Vector
 
-_OUT = os.path.join(tempfile.gettempdir(), "bl_claude_loop")
+# One folder per Blender process: two windows must never overwrite each other's pictures.
+_OUT = os.path.join(tempfile.gettempdir(), "bl_claude_loop", str(os.getpid()))
 _last = {}     # State of the last attempt().
 _sheet = {}    # State of the last sheet().
 _count = [0]
@@ -74,17 +77,39 @@ def _focus(ob, focus, radius=None):
     """Frame (center, half) for a point or a named recipe part. None if there is no focus."""
     if focus is None:
         return None
-    if isinstance(focus, str):
-        attr = ob.data.attributes.get("R_" + focus) or ob.data.attributes.get(focus)
-        if attr is None:
-            raise KeyError("no region %r on %s" % (focus, ob.name))
-        wts = np.empty(len(ob.data.vertices), np.float32)
-        attr.data.foreach_get("value", wts)
+    if isinstance(focus, str) or (len(focus) and isinstance(focus[0], str)):
+        wts = _weights(ob, focus)
         m = np.array(ob.matrix_world, np.float32)
         w = _co(ob.data)[wts > 0.5] @ m[:3, :3].T + m[:3, 3]
         lo, hi = w.min(0), w.max(0)
         return (lo + hi) / 2, radius or float(np.linalg.norm(hi - lo)) * 0.6
     return np.array(focus, np.float32), radius or _frame(ob)[1] * 0.3
+
+
+def parts(ob=None):
+    """Names usable as focus= and region=: the recipe parts of this object."""
+    return sorted(a.name[2:] for a in _object(ob).data.attributes if a.name.startswith("R_"))
+
+
+def _weights(ob, names):
+    """Per-vertex weight of one named part, or of several joined (a list of names)."""
+    out = np.zeros(len(ob.data.vertices), np.float32)
+    for name in ([names] if isinstance(names, str) else names):
+        attr = ob.data.attributes.get("R_" + name) or ob.data.attributes.get(name)
+        if attr is None:
+            raise KeyError("no part %r on %s; parts are: %s" % (name, ob.name, ", ".join(parts(ob))))
+        w = np.empty(len(out), np.float32)
+        attr.data.foreach_get("value", w)
+        out = np.maximum(out, w)
+    return out
+
+
+def _fit(eye, lo, hi, pad=1.1):
+    """Half-width that just frames the box lo..hi seen from `eye` (so the object fills the panel)."""
+    q = Vector(eye).normalized().to_track_quat('Z', 'Y')
+    ext = (np.array(hi) - np.array(lo)) / 2
+    return float(max(np.abs(np.array(q @ Vector((1, 0, 0)))) @ ext,
+                     np.abs(np.array(q @ Vector((0, 1, 0)))) @ ext)) * pad
 
 
 def _object(ob):
@@ -117,7 +142,7 @@ def _bounds(ob, mesh=None):
     return w.min(0), w.max(0)
 
 
-def _shot(eye_dir, center, half, size):
+def _shot(eye_dir, center, half, size, label=None):
     """One square picture, orthographic, looking at `center` from `eye_dir`."""
     win, area, region = _view3d()
     space = area.spaces.active
@@ -152,6 +177,21 @@ def _shot(eye_dir, center, half, size):
         with bpy.context.temp_override(window=win, area=area, region=region):
             off.draw_view3d(bpy.context.scene, bpy.context.view_layer, space, region,
                             cam.inverted(), proj, do_color_management=True, draw_background=True)
+        if label:
+            try:
+                import blf
+                with off.bind():
+                    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+                        gpu.matrix.load_identity()
+                        gpu.matrix.load_projection_matrix(Matrix(((2 / size, 0, 0, -1), (0, 2 / size, 0, -1),
+                                                                  (0, 0, -1, 0), (0, 0, 0, 1))))
+                        blf.size(0, max(size / 16.0, 11.0))
+                        for dx, dy, col in ((1, -1, (0, 0, 0, 1)), (0, 0, (1, 0.85, 0.2, 1))):
+                            blf.position(0, 6 + dx, size - size / 16.0 - 8 + dy, 0)
+                            blf.color(0, *col)
+                            blf.draw(0, str(label))
+            except Exception:
+                pass
         buf = off.texture_color.read()
         buf.dimensions = size * size * 4
         px = np.array(buf, dtype=np.float32).reshape(size, size, 4)
@@ -215,7 +255,7 @@ def _grid(panels, columns):
     return grid
 
 
-def review(ob=None, size=224, columns=4, parts=None, path=None, isolate=True):
+def review(ob=None, size=256, columns=4, parts=None, path=None, isolate=True):
     """Inspection sheet for judging whether a sculpt is finished.
 
     Row one: front, side, back, three-quarter. Then one close-up per named part (recipe parts by
@@ -225,31 +265,41 @@ def review(ob=None, size=224, columns=4, parts=None, path=None, isolate=True):
     ob = _object(ob)
     bpy.context.view_layer.update()
     names = list(parts) if parts else sorted(a.name[2:] for a in ob.data.attributes if a.name.startswith("R_"))
-    center, half = _frame(ob)
+    lo, hi = _bounds(ob)
+    center, half = (lo + hi) / 2, _frame(ob)[1]
     order = ["front", "side", "back", "three-quarter"]
     m = np.array(ob.matrix_world, np.float32)
+    world = _co(ob.data) @ m[:3, :3].T + m[:3, 3]
     normals = np.empty(len(ob.data.vertices) * 3, np.float32)
     ob.data.vertices.foreach_get("normal", normals)
     normals = normals.reshape(-1, 3) @ m[:3, :3].T
     panels = []
     with _Isolate(ob, isolate):
-        for eye in ((0, -1, 0.15), (1, -0.1, 0.15), (0, 1, 0.2), (0.7, -0.8, 0.4)):
-            panels.append(_shot(eye, center, half, size))
+        for name, eye in zip(list(order), ((0, -1, 0.15), (1, -0.1, 0.15), (0, 1, 0.2), (0.7, -0.8, 0.4))):
+            panels.append(_shot(eye, center, _fit(eye, lo, hi), size, label=name))
         for name in names:
-            wts = np.empty(len(ob.data.vertices), np.float32)
-            ob.data.attributes["R_" + name].data.foreach_get("value", wts)
-            sel = wts > 0.5
+            sel = _weights(ob, name) > 0.5
             if not sel.any():
                 continue
+            x = world[sel, 0]
+            if x.min() < center[0] - half * 0.08 and x.max() > center[0] + half * 0.08:
+                side = sel & (world[:, 0] > center[0])
+                if side.sum() < sel.sum() * 0.7:      # A mirrored pair, not one part on the midline.
+                    sel = side
+            plo, phi = world[sel].min(0), world[sel].max(0)
+            # Look from the way the part's surface faces (an eye from its side, a tail from behind),
+            # or failing that from the side of the animal it sits on. Always near eye level.
             n = normals[sel].mean(0)
-            n[0] = abs(n[0])                 # Mirrored pairs: look at the +X one.
-            if np.linalg.norm(n) < 0.15:
-                n = np.array([0.6, -0.8, 0.3], np.float32)
-            n = n / np.linalg.norm(n) + np.array([0.0, 0.0, 0.25], np.float32)
-            w = _co(ob.data)[sel] @ m[:3, :3].T + m[:3, 3]
-            w = w[w[:, 0] >= np.median(w[:, 0]) - 1e-6] if (w[:, 0].max() - w[:, 0].min()) > half else w
-            lo, hi = w.min(0), w.max(0)
-            panels.append(_shot(tuple(n), (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) * 0.65, half * 0.12), size))
+            n[2] = 0.0
+            if np.linalg.norm(n) < 0.2:
+                n = (plo + phi) / 2 - center
+                n[2] = 0.0
+            if np.linalg.norm(n) < half * 0.05:
+                n = np.array([0.7, -0.8, 0.0], np.float32)
+            n = n / np.linalg.norm(n)
+            n[2] = 0.25
+            panels.append(_shot(tuple(n), (plo + phi) / 2,
+                                max(float(np.linalg.norm(phi - plo)) * 0.75, half * 0.2), size, label=name))
             order.append(name)
     refs, _refs[:] = list(_refs), []
     try:
@@ -300,9 +350,14 @@ def glance(ob=None, views=("iso",), size=256, isolate=True, path=None, focus=Non
     """Picture of the object from one or more named views (or eye-direction vectors)."""
     ob = _object(ob)
     bpy.context.view_layer.update()
-    center, half = _focus(ob, focus, radius) or _frame(ob)
+    zoom = _focus(ob, focus, radius)
+    lo, hi = _bounds(ob)
     with _Isolate(ob, isolate):
-        panels = [_shot(_VIEWS.get(v, v), center, half, size) for v in views]
+        panels = []
+        for v in views:
+            eye = _VIEWS.get(v, v)
+            center, half = zoom or ((lo + hi) / 2, _fit(eye, lo, hi))
+            panels.append(_shot(eye, center, half, size, label=v if isinstance(v, str) else None))
     return _save(panels, path)
 
 
@@ -329,6 +384,9 @@ def _change_view(ob, before, after_mesh):
     w = b[moved] @ m[:3, :3].T + m[:3, 3]
     lo, hi = w.min(0), w.max(0)
     zoom = ((lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) * 0.7, 1e-4))
+    whole = float(np.linalg.norm(b.max(0) - b.min(0)))
+    if np.linalg.norm(hi - lo) > 0.6 * whole:     # Spread out (fur): close-up where it moved most.
+        zoom = (b[int(d.argmax())] @ m[:3, :3].T + m[:3, 3], whole * 0.16)
     info = dict(changed=int(moved.sum()), max_move_mm=round(float(d.max()) * 1000, 2),
                 at=[round(float(v), 3) for v in (lo + hi) / 2])
     return tuple(eye), zoom, info
@@ -352,6 +410,7 @@ def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=Non
     ob = _object(ob)
     if ob.mode != 'OBJECT':
         raise RuntimeError("attempt() needs the object in Object Mode")
+    _focus(ob, focus, radius)          # A bad focus name fails here, before anything changes.
     if _last:
         keep()
     before = ob.data.copy()
@@ -364,21 +423,29 @@ def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=Non
     eye, zoom, info = _change_view(ob, before, ob.data)
     if view is not None:
         eye = _VIEWS.get(view, view)
-    center, half = _frame(ob)
-    zoom = _focus(ob, focus, radius) or zoom
+    lo, hi = _bounds(ob)
+    center, half = (lo + hi) / 2, _fit(eye, lo, hi)
+    focused = _focus(ob, focus, radius)
     after_mesh = ob.data
+    # With focus=: before and after both zoomed there, then the whole. Without: whole, whole, close-up.
+    if focused:
+        frames = [("before", focused), ("after", focused), ("after, whole", (center, half))]
+    else:
+        frames = [("before", (center, half)), ("after", (center, half))]
+        if zoom:
+            frames.append(("after, close-up", zoom))
+    panels = [None] * len(frames)
     with _Isolate(ob, isolate):
-        after = _shot(eye, center, half, size)
-        panels = [None, after]
-        if zoom and zoom[1] < half * 0.9:
-            panels.append(_shot(eye, zoom[0], zoom[1], size))
+        for i, (name, (c, h)) in enumerate(frames):
+            if i:
+                panels[i] = _shot(eye, c, h, size, label=name)
         ob.data = before
         bpy.context.view_layer.update()
-        panels[0] = _shot(eye, center, half, size)
+        panels[0] = _shot(eye, frames[0][1][0], frames[0][1][1], size, label="before")
         ob.data = after_mesh
         bpy.context.view_layer.update()
     _last.update(ob=ob, before=before, label=label)
-    info.update(label=label, picture=_save(panels), panels="before | after" + (" | close-up" if len(panels) > 2 else ""))
+    info.update(label=label, picture=_save(panels), panels=" | ".join(f[0] for f in frames))
     if isinstance(result, dict) and "brush" in result:
         info["brush"] = result["brush"]
     return info
@@ -437,15 +504,16 @@ def sheet(ob, variants, size=224, isolate=True, view=None, focus=None, radius=No
             if info.get("changed"):
                 eye = e
                 break
-    center, half = _focus(ob, focus, radius) or _frame(ob)
+    lo, hi = _bounds(ob)
+    center, half = _focus(ob, focus, radius) or ((lo + hi) / 2, _fit(eye, lo, hi))
     panels = []
     with _Isolate(ob, isolate):
         bpy.context.view_layer.update()
-        panels.append(_shot(eye, center, half, size))
-        for mesh in results.values():
+        panels.append(_shot(eye, center, half, size, label="base"))
+        for key, mesh in results.items():
             ob.data = mesh
             bpy.context.view_layer.update()
-            panels.append(_shot(eye, center, half, size))
+            panels.append(_shot(eye, center, half, size, label=key))
         ob.data = base
         bpy.context.view_layer.update()
     _sheet.update(ob=ob, base=base, results=results, name=name)

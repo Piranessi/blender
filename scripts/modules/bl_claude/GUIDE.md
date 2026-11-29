@@ -13,28 +13,34 @@ L, H, R = bl_claude.loop, bl_claude.hands, bl_claude.reference
 - `cb.build({"parts": [...]}, "Name", voxel=0.0012)` makes the block-out (see BRIDGE.md). Every part becomes a named region you can zoom on and aim tools at.
 - Everything is in metres, Z up, the animal faces -Y. A hand-sized animal is 0.08 to 0.15 long.
 - Tools want the object in Object Mode between calls; brushes switch modes themselves.
+- `L.parts(ob)` lists your part names. Those names, or a list of them, are what `focus=` and `region=` take.
+- `L`, `H`, `R` are only suggestions; if you already use those names for something else, pick others.
+- Brushes cannot make a mark finer than about 1.5 times the voxel size. At voxel 0.0012 the smallest useful radius is about 2 mm. Finer detail needs a finer voxel in the block-out.
 
 ## The four stages. Do not skip ahead.
 
 **1. Reference.** `found = R.find("barn owl")`, look at `R.sheet(found)`, `R.fetch()` two or three (side, front, a detail), then `R.use([paths])`. From now on every picture shows them on the left. Before building, write down five things the photo shows that you would have got wrong from memory.
 
 **2. Block-out.** Proportions and pose only, from the photo. Compare with `L.glance(ob, views=(...))` from the photo's angle. Fix proportions by editing the recipe (`cb.edit_part`, `cb.rebuild`), not with brushes. Stop when the silhouette alone says which animal it is.
+Small separate shapes belong here, as recipe parts, not later as brushwork: toes (three or four small capsules per paw), claws, nose, eyeballs, eyelids. Brushes cannot make a toe; a capsule can.
+Where two parts leave a hard ring or step at their join (tail segments, neck), raise their `blend` now. Smoothing it later wipes the fur.
 Warning: rebuilding the recipe drops sculpting wherever a part moved. Finish the block-out before stage 3.
 
-**3. Forms.** The shapes that make it this animal and not a toy: muzzle planes, eye sockets and lids, ear cups, haunch and shoulder masses, paws with toes, where the tail joins. One feature per `L.attempt(...)`, zoomed with `focus="part"`. Anything you are unsure of goes on an `L.sheet({...})` of two or three variants.
+**3. Forms.** The shapes that make it this animal and not a toy: muzzle planes, eye sockets and lids, ear cups, haunch and shoulder masses, paws with toes, where the tail joins. One feature per `L.attempt(...)`, zoomed with `focus="<part name>"` (before and after are both shown zoomed there). Anything you are unsure of goes on an `L.sheet({...})` of two or three variants.
 
-**4. Surface.** Fur, feathers, skin, wrinkles. Use `H.flow(...)`: one call lays dozens of strokes that follow a direction. Fur runs from the nose backward and downward; start with the big masses, then the face with shorter, finer strokes. A sculpt with a bare smooth body is not finished.
+**4. Surface.** Fur, feathers, skin, wrinkles. Use `H.flow(...)`: one call lays dozens of strokes that follow a direction. Pass a list of parts as `region=` for one continuous coat (one part at a time leaves seams), and `coverage=3` to let the tool pick the stroke count. Soft (`Draw`) or wiry (`Draw Sharp`) depends on the animal: put both on a sheet. Fur runs from the nose backward and downward; start with the big masses, then the face with shorter, finer strokes. A sculpt with a bare smooth body is not finished.
 
 ## Judging
 
 - Keep only what you can see improved the picture. "Hardly visible" means undo and go bigger, or zoom in and look again. Keeping everything is not judging.
 - Undoing is normal and free. A session with no undos means you were not really looking.
 - When a brush surprises you, do not reason about why. Put two or three alternatives on a sheet and pick by eye.
-- Small things need a zoom: `focus="head"` or `focus=(x, y, z), radius=0.02`.
+- Small things need a zoom: `focus="<part name>"`, `focus=["skull", "snout"]`, or `focus=(x, y, z), radius=0.02`.
+- Do all smoothing and seam fixing before stage 4. `Smooth` erases fur.
 
 ## Done means
 
-Run `L.review(ob)`. It shows every side and a close-up of every part. You are done when, in that sheet:
+Run `L.review(ob)`. It shows every side and a close-up of every part, each labelled with its name. You are done when, in that sheet:
 
 1. the silhouette reads as the animal from front, side and back;
 2. no part is still a plain block-out primitive (tube legs, ball paws, cone ears);

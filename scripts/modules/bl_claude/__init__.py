@@ -26,6 +26,13 @@ FEATURES = (
 _registered = []
 
 
+def guide():
+    """The working method for sculpting with these tools. Read this first."""
+    import os
+    with open(os.path.join(os.path.dirname(__file__), "GUIDE.md")) as f:
+        return f.read()
+
+
 def __getattr__(name):
     if name in FEATURES:
         module = importlib.import_module("." + name, __name__)

@@ -1,0 +1,66 @@
+# Sculpting in Blender Claude: the working method
+
+You sculpt the way a person does: one big action, a glance at a picture, keep or undo.
+You never reason about vertices and you never judge from numbers. Pictures decide.
+
+## Setup (once per session)
+
+```python
+import bl_claude
+L, H, R = bl_claude.loop, bl_claude.hands, bl_claude.reference
+```
+
+- `cb.build({"parts": [...]}, "Name", voxel=0.0012)` makes the block-out (see BRIDGE.md). Every part becomes a named region you can zoom on and aim tools at.
+- Everything is in metres, Z up, the animal faces -Y. A hand-sized animal is 0.08 to 0.15 long.
+- Tools want the object in Object Mode between calls; brushes switch modes themselves.
+
+## The four stages. Do not skip ahead.
+
+**1. Reference.** `found = R.find("barn owl")`, look at `R.sheet(found)`, `R.fetch()` two or three (side, front, a detail), then `R.use([paths])`. From now on every picture shows them on the left. Before building, write down five things the photo shows that you would have got wrong from memory.
+
+**2. Block-out.** Proportions and pose only, from the photo. Compare with `L.glance(ob, views=(...))` from the photo's angle. Fix proportions by editing the recipe (`cb.edit_part`, `cb.rebuild`), not with brushes. Stop when the silhouette alone says which animal it is.
+Warning: rebuilding the recipe drops sculpting wherever a part moved. Finish the block-out before stage 3.
+
+**3. Forms.** The shapes that make it this animal and not a toy: muzzle planes, eye sockets and lids, ear cups, haunch and shoulder masses, paws with toes, where the tail joins. One feature per `L.attempt(...)`, zoomed with `focus="part"`. Anything you are unsure of goes on an `L.sheet({...})` of two or three variants.
+
+**4. Surface.** Fur, feathers, skin, wrinkles. Use `H.flow(...)`: one call lays dozens of strokes that follow a direction. Fur runs from the nose backward and downward; start with the big masses, then the face with shorter, finer strokes. A sculpt with a bare smooth body is not finished.
+
+## Judging
+
+- Keep only what you can see improved the picture. "Hardly visible" means undo and go bigger, or zoom in and look again. Keeping everything is not judging.
+- Undoing is normal and free. A session with no undos means you were not really looking.
+- When a brush surprises you, do not reason about why. Put two or three alternatives on a sheet and pick by eye.
+- Small things need a zoom: `focus="head"` or `focus=(x, y, z), radius=0.02`.
+
+## Done means
+
+Run `L.review(ob)`. It shows every side and a close-up of every part. You are done when, in that sheet:
+
+1. the silhouette reads as the animal from front, side and back;
+2. no part is still a plain block-out primitive (tube legs, ball paws, cone ears);
+3. the surface has direction and texture everywhere, not just on the face;
+4. left and right match where they should;
+5. nothing looks worse zoomed in than it did zoomed out.
+
+Say honestly which of the five fail.
+
+## What works (learned the hard way)
+
+| Want | Use |
+|---|---|
+| Raised patch or wart | `Clay`, two-point stroke on the spot |
+| Clean line (mouth, crease) | `Crease Sharp`, small radius, strength 0.5 |
+| Thin raised fold or rim | `Draw`, radius 1.5 to 3 mm, along `H.path(...)` |
+| Broad mass (haunch, cheek) | `Draw` large radius, or `Inflate/Deflate` |
+| Move a whole feature | `H.grab(ob, at, delta, radius)` |
+| Hollow (eye socket, ear cup, nostril) | `Draw` with `invert=True` |
+| Fur, feathers, wrinkles | `H.flow(...)` |
+
+- Lines: always pass rough control points through `H.path(ob, pts)` first. Raw points give wobbly strokes.
+- Mirror: pass `symmetry="X"`. The default is one side only.
+- Avoid for form: `Layer` (spikes), `Clay Strips` at large radius (slabs), `Blob` at small radius (pimples).
+- Brush names are exact; list them with `H.brushes()`.
+
+## If a tool gets in your way
+
+That is the tool's fault, not yours. Work around it, and report exactly what happened: what you called, what you expected, what you got. Those reports are how the tools get fixed.

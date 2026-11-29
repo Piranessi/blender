@@ -234,3 +234,97 @@ def grab(ob, at, delta, radius, brush="Grab", steps=8, strength=1.0, **kw):
     t = np.linspace(0.0, 1.0, max(int(steps), 2), dtype=np.float32)[:, None]
     points = at + t * delta
     return stroke(ob, brush, points, radius, strength=strength, spacing=0, **kw)
+
+
+def on_surface(ob, points):
+    """World points snapped onto the object's surface."""
+    ob = _object(ob)
+    m = ob.matrix_world
+    mi = m.inverted()
+    return [tuple(m @ ob.closest_point_on_mesh(mi @ mathutils.Vector(tuple(p)))[1]) for p in points]
+
+
+def path(ob, points, n=40, relax=4):
+    """A smooth line on the surface through a few rough control points (world space).
+
+    Use it for anything drawn as a line (rims, mouths, ridges, folds): strokes along raw
+    hand-typed points come out wobbly.
+    """
+    pts = np.asarray(points, np.float64)
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    t = np.linspace(0.0, cum[-1], n)
+    res = np.stack([np.interp(t, cum, pts[:, k]) for k in range(3)], 1)
+    res = np.array(on_surface(ob, res))
+    for _ in range(relax):
+        res[1:-1] = (res[:-2] + 2.0 * res[1:-1] + res[2:]) / 4.0
+        res = np.array(on_surface(ob, res))
+    return [tuple(p) for p in res]
+
+
+def flow(ob, brush="Draw", region=None, direction=(0.0, 1.0, -0.5), away_from=None, count=400,
+         length=0.024, radius=0.003, strength=0.3, steps=8, jitter=0.25, seed=0, symmetry=None,
+         invert=False):
+    """Many short strokes that follow a direction over the surface: fur, feathers, wrinkles, scales.
+
+    One call lays `count` strokes starting at random places in `region` (a recipe part name, or
+    None for everywhere). Each runs `length` metres along `direction` (a world vector), or away
+    from the point `away_from`, bending with the surface and fading out. Judge it with one glance.
+
+    The defaults give soft fur tufts on an animal about 12 cm long (400 strokes covers one part;
+    use region=None and a higher count for the whole body). Scale length and radius with the
+    animal. Shorter and finer (length 0.01, radius 0.0015) suits a face; brush "Draw Sharp"
+    gives wiry hair; invert=True cuts grooves for wrinkles or feather barbs.
+    """
+    ob = _object(ob)
+    me = ob.data
+    m = np.array(ob.matrix_world, np.float64)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64) @ m[:3, :3].T + m[:3, 3]
+    w = np.ones(len(co))
+    if region is not None:
+        attr = me.attributes.get("R_" + region) or me.attributes.get(region)
+        if attr is None:
+            raise KeyError("no region %r on %s" % (region, ob.name))
+        wf = np.empty(len(co), np.float32)
+        attr.data.foreach_get("value", wf)
+        w = np.clip(wf.astype(np.float64), 0.0, 1.0)
+    if w.sum() <= 0:
+        raise ValueError("region is empty")
+    rng = np.random.default_rng(seed)
+    starts = rng.choice(len(co), size=count, p=w / w.sum())
+    mw = ob.matrix_world
+    mwi = mw.inverted()
+    rot = mw.to_3x3()
+    paths = []
+    for i in starts:
+        p = co[i].copy()
+        pts = [tuple(p)]
+        for _ in range(steps):
+            d = (p - np.asarray(away_from, np.float64)) if away_from is not None \
+                else np.asarray(direction, np.float64).copy()
+            d = d / (np.linalg.norm(d) + 1e-12) + jitter * rng.normal(size=3)
+            _ok, loc, nrm, _idx = ob.closest_point_on_mesh(mwi @ mathutils.Vector(tuple(p)))
+            n = np.array(rot @ nrm)
+            n /= np.linalg.norm(n) + 1e-12
+            d -= n * float(d @ n)
+            d /= np.linalg.norm(d) + 1e-12
+            p = p + d * (length / steps)
+            p = np.array(mw @ ob.closest_point_on_mesh(mwi @ mathutils.Vector(tuple(p)))[1])
+            pts.append(tuple(p))
+        paths.append(pts)
+    old_mode = ob.mode
+    moved = 0
+    try:
+        taper = np.linspace(1.0, 0.25, steps + 1)
+        for pts in paths:
+            r = stroke(ob, brush, pts, radius, strength=strength, pressure=taper, symmetry=symmetry,
+                       invert=invert, restore=False)
+            moved += r["verts_moved"]
+    finally:
+        if old_mode != 'SCULPT' and ob.mode == 'SCULPT':
+            with bpy.context.temp_override(**_view3d()):
+                bpy.ops.object.mode_set(mode=old_mode)
+            bpy.app.driver_namespace.pop("claude_owns_mode", None)
+    return dict(brush=brush, strokes=len(paths), verts_touched=moved)

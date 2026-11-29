@@ -5,6 +5,7 @@ bl_claude.loop: act, glance, keep or undo.
 The way a person sculpts: use one big tool, look, decide. Each call hands back a small
 picture (a PNG path to read), not numbers to reason about.
 
+    review(ob)                      -> inspection sheet: all sides plus a close-up of every part
     glance(ob)                      -> picture of the object as it is
     attempt(ob, action, label)      -> runs action(ob); picture = before | after | close-up
     keep() / undo()                 -> decide about the last attempt
@@ -134,6 +135,19 @@ def _shot(eye_dir, center, half, size):
     off = gpu.types.GPUOffScreen(size, size)
     overlays = space.overlay.show_overlays
     space.overlay.show_overlays = False
+    # Shade so small forms read at thumbnail size: ridges lit, creases dark, soft shadow.
+    shading, was = space.shading, {}
+    for key, value in (("light", 'STUDIO'), ("color_type", 'SINGLE'), ("single_color", (0.8, 0.8, 0.8)),
+                       ("show_cavity", True), ("cavity_type", 'BOTH'), ("cavity_ridge_factor", 1.2),
+                       ("cavity_valley_factor", 1.4), ("curvature_ridge_factor", 1.2),
+                       ("curvature_valley_factor", 1.4), ("show_shadows", True), ("shadow_intensity", 0.35)):
+        try:
+            was[key] = getattr(shading, key)
+            if key == "single_color":
+                was[key] = tuple(was[key])
+            setattr(shading, key, value)
+        except Exception:
+            was.pop(key, None)
     try:
         with bpy.context.temp_override(window=win, area=area, region=region):
             off.draw_view3d(bpy.context.scene, bpy.context.view_layer, space, region,
@@ -145,6 +159,11 @@ def _shot(eye_dir, center, half, size):
             px /= 255.0
     finally:
         space.overlay.show_overlays = overlays
+        for key, value in was.items():
+            try:
+                setattr(shading, key, value)
+            except Exception:
+                pass
         off.free()
     px[..., 3] = 1.0
     return px
@@ -172,6 +191,78 @@ def _save(panels, path=None):
     finally:
         bpy.data.images.remove(img)
     return path
+
+
+def _grid(panels, columns):
+    """Panels in rows of `columns`, read left to right, top to bottom."""
+    size = panels[0].shape[0]
+    blank = np.full((size, size, 4), 0.08, np.float32)
+    blank[..., 3] = 1.0
+    panels = list(panels)
+    while len(panels) % columns:
+        panels.append(blank)
+    gap = np.ones((size, 4, 4), np.float32)
+    rows = []
+    for r in range(0, len(panels), columns):
+        row = [panels[r]]
+        for p in panels[r + 1:r + columns]:
+            row += [gap, p]
+        rows.append(np.concatenate(row, axis=1))
+    line = np.ones((4, rows[0].shape[1], 4), np.float32)
+    grid = rows[-1]                      # Image memory is bottom-up: last row goes first.
+    for row in reversed(rows[:-1]):
+        grid = np.concatenate([grid, line, row], axis=0)
+    return grid
+
+
+def review(ob=None, size=224, columns=4, parts=None, path=None, isolate=True):
+    """Inspection sheet for judging whether a sculpt is finished.
+
+    Row one: front, side, back, three-quarter. Then one close-up per named part (recipe parts by
+    default), each seen from the side that part faces. Nothing hides at this zoom: bare or
+    lumpy parts show. Returns the picture path and the panel order.
+    """
+    ob = _object(ob)
+    bpy.context.view_layer.update()
+    names = list(parts) if parts else sorted(a.name[2:] for a in ob.data.attributes if a.name.startswith("R_"))
+    center, half = _frame(ob)
+    order = ["front", "side", "back", "three-quarter"]
+    m = np.array(ob.matrix_world, np.float32)
+    normals = np.empty(len(ob.data.vertices) * 3, np.float32)
+    ob.data.vertices.foreach_get("normal", normals)
+    normals = normals.reshape(-1, 3) @ m[:3, :3].T
+    panels = []
+    with _Isolate(ob, isolate):
+        for eye in ((0, -1, 0.15), (1, -0.1, 0.15), (0, 1, 0.2), (0.7, -0.8, 0.4)):
+            panels.append(_shot(eye, center, half, size))
+        for name in names:
+            wts = np.empty(len(ob.data.vertices), np.float32)
+            ob.data.attributes["R_" + name].data.foreach_get("value", wts)
+            sel = wts > 0.5
+            if not sel.any():
+                continue
+            n = normals[sel].mean(0)
+            n[0] = abs(n[0])                 # Mirrored pairs: look at the +X one.
+            if np.linalg.norm(n) < 0.15:
+                n = np.array([0.6, -0.8, 0.3], np.float32)
+            n = n / np.linalg.norm(n) + np.array([0.0, 0.0, 0.25], np.float32)
+            w = _co(ob.data)[sel] @ m[:3, :3].T + m[:3, 3]
+            w = w[w[:, 0] >= np.median(w[:, 0]) - 1e-6] if (w[:, 0].max() - w[:, 0].min()) > half else w
+            lo, hi = w.min(0), w.max(0)
+            panels.append(_shot(tuple(n), (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) * 0.65, half * 0.12), size))
+            order.append(name)
+    refs, _refs[:] = list(_refs), []
+    try:
+        grid = _grid(_ref_panels(size) * 0 + panels, columns) if not refs else None
+        if refs:
+            _refs[:] = refs
+            grid = _grid(_ref_panels(size) + panels, columns)
+            order = ["reference"] * len(refs) + order
+            _refs[:] = []
+        out = _save([grid], path)
+    finally:
+        _refs[:] = refs
+    return dict(picture=out, panels=order, columns=columns)
 
 
 class _Isolate:

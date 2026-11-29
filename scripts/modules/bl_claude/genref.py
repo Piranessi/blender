@@ -26,17 +26,26 @@ AGY = os.path.expanduser("~/.gemini/bin/agy")
 BRAIN = os.path.expanduser("~/.gemini/antigravity-cli/brain")
 OUT = os.path.expanduser("~/claudes-room/references/generated")
 
+# Every line here is a lesson from a model that came out wrong. The sheet is drawn to order, so ask
+# for what the builder needs instead of repairing it afterwards.
 _COMMON = ("Orthographic, no perspective, every view at exactly the same scale and standing on the same "
-           "baseline. Realistic proportions, realistic painted style with clear material colours. Flat even "
-           "lighting, no cast shadows, no ground shadow. Plain solid mid-grey background. No text, no labels, "
-           "no props, no weapons, no scenery. Wide 16:9 image.")
+           "baseline. Leave a wide empty gap between the views: no view may touch or overlap another, and "
+           "nothing may be cropped by the image edge (the whole tail, every wing tip and horn must be inside). "
+           "Realistic proportions, realistic painted style with clear material colours. Flat even lighting, "
+           "no cast shadows, no ground shadow, no ground line. The background is one flat pure magenta "
+           "(#FF00FF) with no gradient, and magenta appears nowhere on the subject. A thin dark outline "
+           "around the whole figure. No text, no labels, no props, no weapons, no scenery. Wide 16:9 image.")
 
 KINDS = {
     # name: (views left to right, layout sentence)
     "humanoid": (("front", "side", "back"),
                  "Three full-body views side by side: FRONT view, exact SIDE profile facing left, BACK view. "
                  "Relaxed A-pose: arms straight, held about 35 degrees away from the body, palms toward the "
-                 "thighs, fingers slightly apart; legs slightly apart; neutral face, mouth closed."),
+                 "thighs, fingers slightly apart; legs slightly apart; neutral face, mouth closed. "
+                 "IMPORTANT, in the SIDE view only: leave both arms out entirely (do not draw them), so the "
+                 "whole side of the chest, waist and hip, with its clothing, is fully visible. A tail, wings "
+                 "or anything else growing from the back is drawn ONLY in the SIDE view, held clear of the "
+                 "body, and left out of the FRONT and BACK views (there it would be painted onto the legs)."),
     "creature": (("side", "front", "top"),
                  "Three full-body views side by side: exact SIDE profile facing left, FRONT view, TOP view "
                  "looking straight down with the head toward the top of the image. Neutral standing pose on "

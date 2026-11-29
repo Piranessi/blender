@@ -293,11 +293,13 @@ def _cutout(px, box, spots=(), pale=False):
         core |= (xs - sx_ * w) ** 2 + (ys - sy_ * h) ** 2 < (0.025 * max(w, h)) ** 2
     if out.sum() < 50 or core.sum() < 50:
         return np.ones((h, w), np.float32)
-    if px[out].std(0).max() < 0.04:                  # Plain backdrop (a drawn sheet): no guessing needed.
-        m = _plain(px, np.median(px[out], 0))
+    rim = np.concatenate([px[:4].reshape(-1, 3), px[-4:].reshape(-1, 3), px[:, :4].reshape(-1, 3), px[:, -4:].reshape(-1, 3)])
+    if rim.std(0).max() < 0.04:                      # Plain backdrop (a drawn sheet): no guessing needed.
+        m = _plain(px, np.median(rim, 0))
         if pale:
-            m &= _box((~_pale(px, np.median(px[out], 0))).astype(np.float32), 3) > 0.6
+            m &= _box((~_pale(px, np.median(rim, 0))).astype(np.float32), 3) > 0.6
         m = m.astype(np.float32)
+        m = (_box(m, max(int(max(h, w) * 0.005), 2)) > 0.97).astype(np.float32)   # Outline pixels are half backdrop.
         m[out] = 0.0
         return np.clip((_box(m, 1) - 0.5) * 4.0 + 0.5, 0.0, 1.0).astype(np.float32)
     flat = f.reshape(-1, f.shape[-1])

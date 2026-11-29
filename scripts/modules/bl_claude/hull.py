@@ -70,6 +70,22 @@ def _runs(on, min_len, min_gap):
     return [r for r in out if r[1] - r[0] >= min_len]
 
 
+def _components(m):
+    """Label connected blobs of a bool image (0 = background), by spreading the smallest label."""
+    lab = np.where(m, np.arange(1, m.size + 1).reshape(m.shape), 0)
+    for _ in range(400):
+        before = lab.copy()
+        for axis in (1, 0):
+            a, mm = (lab, m) if axis == 1 else (lab.T, m.T)
+            run = np.cumsum(~mm, axis=1) + np.arange(a.shape[0])[:, None] * (a.shape[1] + 1)
+            low = np.full(int(run.max()) + 1, m.size + 2)
+            np.minimum.at(low, run[mm], a[mm])
+            a[mm] = low[run[mm]]
+        if (lab == before).all():
+            break
+    return lab
+
+
 _ORDER = {"humanoid": ("front", "side", "back"), "creature": ("side", "front", "top"),
           "long": ("side", "top", "front")}
 
@@ -98,11 +114,35 @@ def views(sheet, kind="humanoid", names=None):
     px = _c._photo(sheet)
     fg = _figure(px)
     h, w = fg.shape
-    blobs = []
+    f = max(int(max(h, w) / 400), 1)                          # Label connected figures at reduced size.
+    small = fg[: h // f * f, : w // f * f].reshape(h // f, f, w // f, f).any((1, 3))
+    lab = _components(small)
+    ids, area = np.unique(lab[lab > 0], return_counts=True)
+    ids = ids[np.argsort(-area)][:len(names)]
+    bg = _bg(px)
+    stem = os.path.splitext(sheet)[0].replace("-turnaround", "")
+    out = {}
+    if len(ids) == len(names) and area.max() and np.sort(area)[::-1][len(names) - 1] > 0.15 * area.max():
+        boxes = []
+        for i in ids:
+            rr, cc = np.where(lab == i)
+            boxes.append((cc.min() * f, rr.min() * f, (cc.max() + 1) * f, (rr.max() + 1) * f, i))
+        # Left to right; in a "long" sheet the two on the left are stacked, top first.
+        boxes.sort(key=lambda b_: b_[0] + b_[2])
+        if kind == "long":
+            boxes[:-1] = sorted(boxes[:-1], key=lambda b_: b_[1])
+        big = np.kron(lab, np.ones((f, f), lab.dtype))
+        big = np.pad(big, ((0, h - big.shape[0]), (0, w - big.shape[1])))
+        for name, (a, c, b, d, i) in zip(names, boxes):
+            m = int(max(b - a, d - c) * 0.06) + 4
+            grow = _blur(big == i, f + 1) > 0.01                # The figure with a rim, nothing of its neighbours.
+            own = np.where(grow[:, :, None], px, bg[None, None, :]).astype(np.float32)
+            out[name] = _write(own[max(c - m, 0):d + m, max(a - m, 0):b + m], "%s-%s.png" % (stem, name))
+        return out
+    # Figures touch each other: fall back to cutting at the thinnest columns.
     cover = fg.mean(0)
     col_runs = _runs(cover > 0.01, w * 0.03, w * 0.012)
     if kind != "long" and len(col_runs) < len(names) and col_runs:
-        # Figures touch (spread wings, wide arms): cut at the thinnest column near each expected border.
         a0, b0 = col_runs[0][0], col_runs[-1][1]
         cuts = [a0]
         for k in range(1, len(names)):
@@ -111,6 +151,7 @@ def views(sheet, kind="humanoid", names=None):
             cuts.append(lo_ + int(np.argmin(cover[lo_:hi_])))
         cuts.append(b0)
         col_runs = [[cuts[k], cuts[k + 1]] for k in range(len(names))]
+    blobs = []
     for a, b in col_runs:
         for c, d in _runs(fg[:, a:b].mean(1) > 0.01, h * 0.05, h * 0.03):
             blobs.append((a, c, b, d))
@@ -118,9 +159,6 @@ def views(sheet, kind="humanoid", names=None):
     if len(blobs) != len(names):
         raise ValueError("found %d figures on the sheet, expected %d (%s): pass names= for the views that "
                          "are there, or ask for the sheet again" % (len(blobs), len(names), ", ".join(names)))
-    out = {}
-    stem = os.path.splitext(sheet)[0].replace("-turnaround", "")
-    bg = _bg(px)
     for name, (a, c, b, d) in zip(names, blobs):
         m = int(max(b - a, d - c) * 0.06) + 4
         own = np.full(px.shape, bg, np.float32)       # Neighbouring figures must not peek into the margin.
@@ -532,7 +570,7 @@ def _paint_slabs(ob, inf, picture):
                        region=s_["name"], occlude=False)
 
 
-def paint(ob, views, order=("side", "front", "back", "top"), saturation=1.0, brightness=1.0):
+def paint(ob, views, order=("side", "front", "back", "top"), saturation=1.0, brightness=1.0, armless_side=False):
     """Project every view of the sheet onto the model as colour. views is what views() returned.
 
     The body made by build() and flat parts made by slab() are painted. Parts you added by hand
@@ -565,7 +603,10 @@ def paint(ob, views, order=("side", "front", "back", "top"), saturation=1.0, bri
         side = v == "side"
         # In a side picture the arm and hand lie over the trunk; on the model they are out to the
         # side, so the trunk would get a hand painted on its hip. Front and back cover it.
-        region = [p for p in own if not (side and p == "torso" and len(own) > 1)]
+        # armless_side=True: the sheet's side view was drawn without arms (genref asks for that), so
+        # it shows the trunk's side properly; then it is the arms that must not take colour from it.
+        skip = () if not side or len(own) < 2 else ("arm", "hand") if armless_side else ("torso",)
+        region = [p for p in own if p not in skip]
         _c.project(ob, picture, box, view="right" if side else v, both_sides=side, spread=0, region=region,
                    pale=inf["pale"])
         done.append(v)

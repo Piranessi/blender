@@ -16,6 +16,8 @@ points, and the active vertex is the one nearest the first point. Brush,
 size, strength, symmetry and object mode are restored afterwards.
 
 Each call returns a short dict: brush, number of samples, verts moved, max move.
+Notes: symmetry=None keeps the mesh's own setting (usually off), so pass symmetry="X" to mirror
+a stroke or a grab. invert=True reverses a brush (Draw digs, Inflate/Deflate deflates).
 """
 
 import bpy

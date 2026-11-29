@@ -10,6 +10,13 @@ picture (a PNG path to read), not numbers to reason about.
     keep() / undo()                 -> decide about the last attempt
     sheet(ob, {"a": fn, "b": fn})   -> picture = base | a | b ...; then pick("a") or pick(None)
 
+Seeing detail: every call takes focus= (a point, or the name of a recipe part such as "head")
+and radius=, which frames the picture on that spot instead of the whole object.
+
+Reference photos: set_reference([paths]) once, and every picture starts with the reference(s)
+on the left, so each glance is a comparison. Several references are fine (mixing animals).
+See bl_claude.reference for finding CC0 photos.
+
 Actions are callables taking the object, e.g. lambda ob: bl_claude.hands.stroke(ob, ...).
 Needs a GUI window (it renders through a 3D viewport, without changing what the user sees).
 The object must be in Object Mode when called; actions may enter and leave Sculpt Mode.
@@ -27,6 +34,56 @@ _OUT = os.path.join(tempfile.gettempdir(), "bl_claude_loop")
 _last = {}     # State of the last attempt().
 _sheet = {}    # State of the last sheet().
 _count = [0]
+_refs = []     # Reference photos as float arrays (rows bottom-up), shown first in every picture.
+
+
+def set_reference(paths=None):
+    """Photos to show at the left of every picture. A path, a list of paths, or None to clear."""
+    _refs.clear()
+    if not paths:
+        return "no reference"
+    for path in ([paths] if isinstance(paths, str) else paths):
+        img = bpy.data.images.load(path)
+        try:
+            w, h = img.size
+            px = np.empty(w * h * 4, np.float32)
+            img.pixels.foreach_get(px)
+            _refs.append(px.reshape(h, w, 4).copy())
+        finally:
+            bpy.data.images.remove(img)
+    return "%d reference(s)" % len(_refs)
+
+
+def _ref_panels(size):
+    panels = []
+    for px in _refs:
+        h, w = px.shape[:2]
+        scale = size / max(w, h)
+        nw, nh = max(int(w * scale), 1), max(int(h * scale), 1)
+        small = px[(np.arange(nh) / scale).astype(int).clip(0, h - 1)][:, (np.arange(nw) / scale).astype(int).clip(0, w - 1)]
+        canvas = np.full((size, size, 4), 0.08, np.float32)
+        y0, x0 = (size - nh) // 2, (size - nw) // 2
+        canvas[y0:y0 + nh, x0:x0 + nw] = small
+        canvas[..., 3] = 1.0
+        panels.append(canvas)
+    return panels
+
+
+def _focus(ob, focus, radius=None):
+    """Frame (center, half) for a point or a named recipe part. None if there is no focus."""
+    if focus is None:
+        return None
+    if isinstance(focus, str):
+        attr = ob.data.attributes.get("R_" + focus) or ob.data.attributes.get(focus)
+        if attr is None:
+            raise KeyError("no region %r on %s" % (focus, ob.name))
+        wts = np.empty(len(ob.data.vertices), np.float32)
+        attr.data.foreach_get("value", wts)
+        m = np.array(ob.matrix_world, np.float32)
+        w = _co(ob.data)[wts > 0.5] @ m[:3, :3].T + m[:3, 3]
+        lo, hi = w.min(0), w.max(0)
+        return (lo + hi) / 2, radius or float(np.linalg.norm(hi - lo)) * 0.6
+    return np.array(focus, np.float32), radius or _frame(ob)[1] * 0.3
 
 
 def _object(ob):
@@ -97,6 +154,7 @@ def _save(panels, path=None):
     """Panels side by side with a thin gap, written as a PNG. Returns the path."""
     os.makedirs(_OUT, exist_ok=True)
     h = panels[0].shape[0]
+    panels = _ref_panels(h) + list(panels)
     gap = np.ones((h, 4, 4), np.float32)
     strip = [panels[0]]
     for p in panels[1:]:
@@ -125,7 +183,7 @@ class _Isolate:
     def __enter__(self):
         if self.on:
             for o in bpy.context.view_layer.objects:
-                if o is not self.ob and not o.hide_get():
+                if o is not None and o is not self.ob and not o.hide_get():
                     o.hide_set(True)
                     self.hidden.append(o)
             bpy.context.view_layer.update()
@@ -147,10 +205,11 @@ def _frame(ob, mesh=None):
     return (lo + hi) / 2, float(np.linalg.norm(hi - lo)) * 0.55
 
 
-def glance(ob=None, views=("iso",), size=256, isolate=True, path=None):
+def glance(ob=None, views=("iso",), size=256, isolate=True, path=None, focus=None, radius=None):
     """Picture of the object from one or more named views (or eye-direction vectors)."""
     ob = _object(ob)
-    center, half = _frame(ob)
+    bpy.context.view_layer.update()
+    center, half = _focus(ob, focus, radius) or _frame(ob)
     with _Isolate(ob, isolate):
         panels = [_shot(_VIEWS.get(v, v), center, half, size) for v in views]
     return _save(panels, path)
@@ -197,7 +256,7 @@ def _restore(ob, before):
         before.name = name
 
 
-def attempt(ob, action, label="", size=256, isolate=True):
+def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=None, view=None):
     """Run action(ob), then return a picture: before | after | close-up of the change."""
     ob = _object(ob)
     if ob.mode != 'OBJECT':
@@ -210,13 +269,17 @@ def attempt(ob, action, label="", size=256, isolate=True):
     except Exception:
         _restore(ob, before)
         raise
+    bpy.context.view_layer.update()
     eye, zoom, info = _change_view(ob, before, ob.data)
+    if view is not None:
+        eye = _VIEWS.get(view, view)
     center, half = _frame(ob)
+    zoom = _focus(ob, focus, radius) or zoom
     after_mesh = ob.data
     with _Isolate(ob, isolate):
         after = _shot(eye, center, half, size)
         panels = [None, after]
-        if zoom and zoom[1] < half * 0.6:
+        if zoom and zoom[1] < half * 0.9:
             panels.append(_shot(eye, zoom[0], zoom[1], size))
         ob.data = before
         bpy.context.view_layer.update()
@@ -253,7 +316,7 @@ def undo():
     return "undid " + label
 
 
-def sheet(ob, variants, size=224, isolate=True, view=None):
+def sheet(ob, variants, size=224, isolate=True, view=None, focus=None, radius=None):
     """Try each variant from the same starting point. Picture: base | variant 1 | variant 2 ..."""
     ob = _object(ob)
     if ob.mode != 'OBJECT':
@@ -283,7 +346,7 @@ def sheet(ob, variants, size=224, isolate=True, view=None):
             if info.get("changed"):
                 eye = e
                 break
-    center, half = _frame(ob)
+    center, half = _focus(ob, focus, radius) or _frame(ob)
     panels = []
     with _Isolate(ob, isolate):
         bpy.context.view_layer.update()

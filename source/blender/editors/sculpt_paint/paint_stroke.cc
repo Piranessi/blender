@@ -1658,9 +1658,25 @@ wmOperatorStatus PaintStroke::exec(bContext *C, wmOperator *op)
   const bool override_location = prop && RNA_property_boolean_get(op->ptr, prop) &&
                                  mode != PaintMode::Texture2D;
 
+  /* Claude: strokes given as 3D points. The screen position is derived from the location, so
+   * the caller never has to know about the viewport. */
+  PropertyRNA *world_space_prop = RNA_struct_find_property(op->ptr, "world_space");
+  const bool world_space = world_space_prop && RNA_property_boolean_get(op->ptr, world_space_prop);
+
   RNA_BEGIN (op->ptr, itemptr, "stroke") {
     float2 mval;
     RNA_float_get_array(&itemptr, "mouse_event", mval);
+    if (world_space) {
+      float3 location;
+      RNA_float_get_array(&itemptr, "location", location);
+      const float3 world_location = math::transform_point(this->vc.obact->object_to_world(),
+                                                          location);
+      if (ED_view3d_project_float_global(this->vc.region, world_location, mval, V3D_PROJ_TEST_NOP) !=
+          V3D_PROJ_RET_OK)
+      {
+        mval = float2(this->vc.region->winx * 0.5f, this->vc.region->winy * 0.5f);
+      }
+    }
 
     if (!stroke_started_) {
       stroke_started_ = this->test_start(op, mval);
@@ -1674,6 +1690,9 @@ wmOperatorStatus PaintStroke::exec(bContext *C, wmOperator *op)
     StrokeStep step;
     RNA_float_get_array(&itemptr, "location", step.location);
     RNA_float_get_array(&itemptr, "mouse_event", step.mouse_event);
+    if (world_space) {
+      step.mouse_event = mval;
+    }
     step.pressure = RNA_float_get(&itemptr, "pressure");
     step.mouse = paint_stroke_jitter_pos(
         this->paint, mode, *this->brush, step.pressure, stroke_mode_, zoom_2d_, mval);

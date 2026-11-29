@@ -5518,8 +5518,12 @@ static void stroke_cache_init(
 
 bool SculptPaintStroke::test_start(wmOperator *op, const float2 mouse)
 {
+  /* Claude: a stroke given as 3D points starts where it is told to, with no view raycast. */
+  PropertyRNA *world_space_prop = RNA_struct_find_property(op->ptr, "world_space");
+  const bool world_space = world_space_prop && RNA_property_boolean_get(op->ptr, world_space_prop);
+
   /* Don't start the stroke until `mouse` goes over the mesh. */
-  if (over_mesh(*this->depsgraph, this->vc, *sculpt_, this->brush, op, mouse)) {
+  if (world_space || over_mesh(*this->depsgraph, this->vc, *sculpt_, this->brush, op, mouse)) {
     Brush &brush = *this->brush;
 
     /* NOTE: This should be removed when paint mode is available. Paint mode can force based on the
@@ -5952,6 +5956,15 @@ void SCULPT_OT_brush_stroke(wmOperatorType *ot)
       "Override Location",
       "Override the given \"location\" array by recalculating object space positions from the "
       "provided \"mouse_event\" positions");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+
+  prop = RNA_def_boolean(
+      ot->srna,
+      "world_space",
+      false,
+      "World Space",
+      "Claude: take each stroke point's \"location\" (object space) as given and derive the "
+      "screen position from it, so the stroke does not depend on where the viewport is looking");
   RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 
   prop = RNA_def_boolean(ot->srna,

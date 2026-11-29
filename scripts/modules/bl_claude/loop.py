@@ -128,6 +128,7 @@ class _Isolate:
                 if o is not self.ob and not o.hide_get():
                     o.hide_set(True)
                     self.hidden.append(o)
+            bpy.context.view_layer.update()
 
     def __exit__(self, *exc):
         for o in self.hidden:

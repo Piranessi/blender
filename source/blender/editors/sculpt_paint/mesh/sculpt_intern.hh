@@ -214,6 +214,11 @@ struct StrokeCache {
 
   StrokeToggleSettings toggle_settings = {};
 
+  /* Claude: the stroke was given as 3D points (brush_stroke world_space=True). Grab-family
+   * brushes then follow the true 3D movement between stroke locations (object space). */
+  bool claude_world_space = false;
+  float3 claude_stroke_location = float3(0);
+
   /* Variants */
   float radius = 0.0f;
   float radius_squared = 0.0f;

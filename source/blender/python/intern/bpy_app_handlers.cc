@@ -179,6 +179,9 @@ static PyStructSequence_Field app_cb_info_fields[] = {
      "exited, or that Blender is exiting in a circumstance that should be treated as if that were "
      "the case. False indicates that Blender is running in background mode, or is exiting due to "
      "failed command line arguments, etc." PYDOC_HANDLER_TYPE_BOOL},
+    /* Claude: sculpt stroke handlers, one string argument "key=value;...". */
+    {"sculpt_stroke_pre", "before the first step of a sculpt stroke (string argument)"},
+    {"sculpt_stroke_post", "after a sculpt stroke finished (string argument with stroke facts)"},
 
 /* sets the permanent tag */
 #define APP_CB_OTHER_FIELDS 1

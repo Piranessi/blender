@@ -44,6 +44,7 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_brush.hh"
+#include "BKE_callbacks.hh" /* Claude: sculpt stroke handlers. */
 #include "BKE_bvhutils.hh"
 #include "BKE_ccg.hh"
 #include "BKE_colortools.hh"
@@ -4181,7 +4182,13 @@ static void brush_delta_update(const Depsgraph &depsgraph,
 
   /* Compute 3d coordinate at same z from original location + mval. */
   mul_v3_m4v3(loc, ob.object_to_world().ptr(), cache->orig_grab_location);
-  ED_view3d_win_to_3d(cache->vc->v3d, cache->vc->region, loc, mval, grab_location);
+  if (cache->claude_world_space) {
+    /* Claude: use the given 3D location instead of the mouse on the view plane. */
+    mul_v3_m4v3(grab_location, ob.object_to_world().ptr(), cache->claude_stroke_location);
+  }
+  else {
+    ED_view3d_win_to_3d(cache->vc->v3d, cache->vc->region, loc, mval, grab_location);
+  }
 
   /* Compute delta to move verts by. */
   if (!stroke_is_first_brush_step_of_symmetry_pass(*ss.cache)) {
@@ -4915,6 +4922,14 @@ struct SculptPaintStroke final : public PaintStroke {
   bool test_cancel() override;
   void update_step(wmOperator *op, const StrokeStep &stroke_step) override;
   void done(bool is_cancel, bool stroke_started) override;
+
+  /* Claude: stroke facts for bpy.app.handlers.sculpt_stroke_post (object space). */
+  bool claude_started_ = false;
+  float3 claude_start_ = float3(0);
+  float3 claude_end_ = float3(0);
+  float claude_path_ = 0.0f;
+  float claude_radius_ = 0.0f;
+  int claude_steps_ = 0;
 };
 
 std::optional<float3> SculptPaintStroke::get_location(const float2 mouse, bool force_original)
@@ -5544,6 +5559,35 @@ bool SculptPaintStroke::test_start(wmOperator *op, const float2 mouse)
 
     cursor_geometry_info_update(*this->depsgraph, *paint, sculpt_, this->vc, base_, mouse, false);
 
+    /* Claude: with 3D input the active vertex is the one nearest the first stroke location,
+     * not whatever the view ray hit first. Only for regular meshes. */
+    if (world_space) {
+      SculptSession &ss = *this->object->runtime->sculpt_session;
+      ss.cache->claude_world_space = true;
+      const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(*this->object);
+      std::optional<float3> first_location;
+      RNA_BEGIN (op->ptr, itemptr, "stroke") {
+        float3 location;
+        RNA_float_get_array(&itemptr, "location", location);
+        first_location = location;
+        break;
+      }
+      RNA_END;
+      if (first_location && pbvh.type() == bke::pbvh::Type::Mesh) {
+        const Mesh &mesh = *id_cast<const Mesh *>(this->object->data);
+        const Span<float3> positions = bke::pbvh::vert_positions_eval(*this->depsgraph,
+                                                                      *this->object);
+        const bke::AttributeAccessor attributes = mesh.attributes();
+        const VArraySpan hide_vert = *attributes.lookup<bool>(".hide_vert",
+                                                              bke::AttrDomain::Point);
+        if (const std::optional<int> nearest = nearest_vert_calc_mesh(
+                pbvh, positions, hide_vert, *first_location, FLT_MAX, false))
+        {
+          ss.set_active_vert(*nearest);
+        }
+      }
+    }
+
     undo::push_begin_ex(*this->scene, *this->object, sculpt_brush_type_name(brush));
 
     return true;
@@ -5651,6 +5695,7 @@ static void stroke_cache_update(ViewContext &vc,
     cache.radius_squared = cache.radius * cache.radius;
   }
 
+  cache.claude_stroke_location = stroke_step.location; /* Claude */
   brush_delta_update(depsgraph, paint, object, brush);
 
   if (brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_ROTATE) {
@@ -5686,6 +5731,18 @@ void SculptPaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &strok
   stroke_modifiers_check(depsgraph, ob, &brush);
   stroke_cache_update(this->vc, depsgraph, sd.paint, brush, ob, stroke_step);
   restore_from_undo_step_if_necessary(depsgraph, sd, ob);
+
+  /* Claude: record stroke path; announce the stroke before its first step changes the mesh. */
+  if (!claude_started_) {
+    claude_started_ = true;
+    claude_start_ = claude_end_ = cache->location;
+    std::string msg = std::string("object=") + (ob.id.name + 2);
+    BKE_callback_exec_string(bmain_, msg.c_str(), BKE_CB_EVT_SCULPT_STROKE_PRE);
+  }
+  claude_path_ += math::distance(claude_end_, float3(cache->location));
+  claude_end_ = cache->location;
+  claude_radius_ = std::max(claude_radius_, cache->radius);
+  claude_steps_++;
 
   if (dyntopo::stroke_is_dyntopo(ob, brush)) {
     cache->base_brush_strength = brush_strength(sd, *cache);
@@ -5772,6 +5829,19 @@ void SculptPaintStroke::done(bool is_cancel, bool stroke_started)
 
   WM_event_add_notifier(this->evil_C, NC_OBJECT | ND_DRAW, &ob);
   brush_exit_tex(sd);
+
+  /* Claude: report the finished stroke to Python. */
+  if (claude_started_) {
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "start=%g %g %g;end=%g %g %g;path=%g;radius=%g;steps=%d;cancel=%d;dyntopo=%d;object=",
+             claude_start_.x, claude_start_.y, claude_start_.z,
+             claude_end_.x, claude_end_.y, claude_end_.z,
+             claude_path_, claude_radius_, claude_steps_, int(is_cancel),
+             int(ss.bm != nullptr));
+    std::string msg = std::string(buf) + (ob.id.name + 2);
+    BKE_callback_exec_string(bmain_, msg.c_str(), BKE_CB_EVT_SCULPT_STROKE_POST);
+  }
 }
 
 void SculptPaintStroke::redraw(bool /*final*/) {}

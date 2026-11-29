@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+bl_claude.hands: real sculpt brushes driven by 3D points.
+
+    from bl_claude import hands
+    hands.stroke("Icosphere", "Draw", [(0, 0, 1), (0.3, 0, 0.95)], radius=0.2)
+    hands.grab(ob, at=(0, 0, 1), delta=(0, 0, 0.3), radius=0.4)
+    hands.brushes()          # names of the essentials sculpt brushes
+
+Points are world space. The stroke runs the real operator
+(bpy.ops.sculpt.brush_stroke with world_space=True), so it needs a window with
+a 3D viewport (not -b background mode). The brush size is a world radius in
+metres (scene-locked size). With world_space, grab-family brushes (Grab, Snake
+Hook, Thumb, Elastic, Pose, Nudge...) follow the true 3D movement between
+points, and the active vertex is the one nearest the first point. Brush,
+size, strength, symmetry and object mode are restored afterwards.
+
+Each call returns a short dict: brush, number of samples, verts moved, max move.
+"""
+
+import bpy
+import mathutils
+import numpy as np
+
+__all__ = ("stroke", "grab", "brushes", "activate_brush")
+
+_ESSENTIALS = "brushes/essentials_brushes-mesh_sculpt.blend/Brush/"
+
+
+def _object(ob):
+    if isinstance(ob, str):
+        found = bpy.data.objects.get(ob)
+        if found is None:
+            raise KeyError("no object named %r" % ob)
+        return found
+    return ob
+
+
+def _view3d():
+    """Override dict for the largest VIEW_3D window region on screen."""
+    wm = bpy.context.window_manager
+    best = None
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region and (best is None or region.width * region.height > best[3]):
+                best = (win, area, region, region.width * region.height)
+    if best is None:
+        raise RuntimeError("hands needs a 3D viewport; not available in background mode")
+    win, area, region, _ = best
+    return dict(window=win, screen=win.screen, area=area, region=region)
+
+
+def brushes():
+    """Names of the essentials mesh sculpt brushes."""
+    import os
+    path = os.path.join(bpy.utils.system_resource('DATAFILES'), "assets", "brushes",
+                        "essentials_brushes-mesh_sculpt.blend")
+    with bpy.data.libraries.load(path) as (src, _dst):
+        return sorted(src.brushes)
+
+
+def activate_brush(name):
+    """Make the essentials sculpt brush `name` current (must be in Sculpt Mode)."""
+    sculpt = bpy.context.scene.tool_settings.sculpt
+    if sculpt.brush and sculpt.brush.name == name:
+        return sculpt.brush
+    bpy.ops.brush.asset_activate(asset_library_type='ESSENTIALS',
+                                 relative_asset_identifier=_ESSENTIALS + name)
+    if not sculpt.brush or sculpt.brush.name != name:
+        raise ValueError("could not activate brush %r (see hands.brushes())" % name)
+    return sculpt.brush
+
+
+def _co(ob):
+    a = np.empty(len(ob.data.vertices) * 3, np.float32)
+    ob.data.vertices.foreach_get("co", a)
+    return a.reshape(-1, 3)
+
+
+def _resample(points, step):
+    """Points along the polyline every `step` metres (keeps both ends)."""
+    if len(points) < 2 or step <= 0:
+        return points
+    seg = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    total = float(seg.sum())
+    if total <= 0:
+        return points[:1]
+    n = max(int(np.ceil(total / step)), 1) + 1
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    t = np.linspace(0.0, total, n)
+    return np.stack([np.interp(t, cum, points[:, k]) for k in range(3)], axis=1).astype(np.float32)
+
+
+class _Saved:
+    """Set attributes and remember old values, to put them back later."""
+
+    def __init__(self):
+        self.items = []
+
+    def set(self, owner, attr, value):
+        if owner is None or not hasattr(owner, attr):
+            return
+        try:
+            old = getattr(owner, attr)
+            setattr(owner, attr, value)
+            self.items.append((owner, attr, old))
+        except Exception:
+            pass
+
+    def restore(self):
+        for owner, attr, old in reversed(self.items):
+            try:
+                setattr(owner, attr, old)
+            except Exception:
+                pass
+        self.items.clear()
+
+
+def stroke(ob, brush, points, radius, strength=None, pressure=1.0, symmetry=None,
+           invert=False, spacing=None, smooth=False, restore=True):
+    """Run sculpt brush `brush` along world-space `points` with world `radius`.
+
+    pressure: scalar or one value per input point.
+    symmetry: None (keep the mesh's setting) or a string of axes, e.g. "X", "XY", "".
+    invert:   stroke in the inverted direction (Ctrl behaviour). smooth: Shift behaviour.
+    spacing:  sample distance in metres; default from the brush spacing (% of diameter).
+    restore:  put the previous brush, settings and object mode back afterwards.
+    """
+    ob = _object(ob)
+    pts = np.asarray(points, np.float32).reshape(-1, 3)
+    if len(pts) == 0:
+        raise ValueError("no points")
+    press = np.broadcast_to(np.asarray(pressure, np.float32), (len(pts),)).copy()
+
+    override = _view3d()
+    saved = _Saved()
+    view_layer = bpy.context.view_layer
+    old_active = view_layer.objects.active
+    old_mode = ob.mode
+    with bpy.context.temp_override(**override):
+        if view_layer.objects.active is not ob:
+            if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            view_layer.objects.active = ob
+        ob.select_set(True)
+        if ob.mode != 'SCULPT':
+            bpy.ops.object.mode_set(mode='SCULPT')
+
+        ts = bpy.context.scene.tool_settings
+        old_brush = ts.sculpt.brush.name if ts.sculpt.brush else None
+        br = activate_brush(brush)
+        try:
+            ups = getattr(ts, "unified_paint_settings", None) or \
+                getattr(ts.sculpt, "unified_paint_settings", None)
+            for owner in (ups, br):
+                saved.set(owner, "use_locked_size", 'SCENE')
+                saved.set(owner, "unprojected_size", radius * 2.0)
+                saved.set(owner, "unprojected_radius", radius)
+            if strength is not None:
+                saved.set(br, "strength", float(strength))
+                saved.set(ups, "strength", float(strength))
+            if symmetry is not None and hasattr(ob.data, "use_mirror_x"):
+                for axis in "XYZ":
+                    saved.set(ob.data, "use_mirror_" + axis.lower(), axis in symmetry.upper())
+
+            if spacing is None:
+                spacing = 2.0 * radius * max(getattr(br, "spacing", 10), 1) / 100.0
+            # Interpolate pressure along the path before resampling it.
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1) if len(pts) > 1 else np.zeros(0)
+            cum_in = np.concatenate([[0.0], np.cumsum(seg)])
+            samples = _resample(pts, spacing)
+            seg_s = np.linalg.norm(np.diff(samples, axis=0), axis=1) if len(samples) > 1 \
+                else np.zeros(0)
+            cum_s = np.concatenate([[0.0], np.cumsum(seg_s)])
+            p_s = np.interp(cum_s, cum_in, press) if len(pts) > 1 else press[:1].repeat(len(samples))
+
+            inv = ob.matrix_world.inverted()
+            items = []
+            for i, (p, pr) in enumerate(zip(samples, p_s)):
+                local = inv @ mathutils.Vector(p.tolist())
+                items.append(dict(name="", location=tuple(local), mouse=(0, 0), mouse_event=(0, 0),
+                                  pressure=float(pr), size=50.0, is_start=(i == 0),
+                                  time=i * 0.01, x_tilt=0.0, y_tilt=0.0))
+
+            before = _co(ob)
+            mode = 'SMOOTH' if smooth else ('INVERT' if invert else 'NORMAL')
+            result = bpy.ops.sculpt.brush_stroke(stroke=items, mode=mode, world_space=True)
+            moved = np.linalg.norm(_co(ob) - before, axis=1)
+        finally:
+            if restore:
+                saved.restore()
+                if old_brush and old_brush != brush:
+                    try:
+                        activate_brush(old_brush)
+                    except Exception:
+                        pass
+                if old_mode != 'SCULPT':
+                    bpy.ops.object.mode_set(mode=old_mode)
+                if old_active is not ob and old_active is not None:
+                    try:
+                        view_layer.objects.active = old_active
+                    except Exception:
+                        pass
+
+    return dict(brush=brush, result=sorted(result)[0], samples=len(items),
+                verts_moved=int((moved > 1e-6).sum()), max_move=round(float(moved.max()), 5)
+                if len(moved) else 0.0)
+
+
+def grab(ob, at, delta, radius, brush="Grab", steps=8, strength=1.0, **kw):
+    """Move the surface around world point `at` by the world vector `delta` with the Grab brush.
+
+    Works along any direction, including straight along the view axis. strength=1.0 (default)
+    makes the point under `at` move by about the full `delta`; None keeps the brush strength.
+    Other grab-family brushes ("Snake Hook", "Elastic Grab", "Thumb", "Pose") also fit here.
+    """
+    at = np.asarray(at, np.float32).reshape(3)
+    delta = np.asarray(delta, np.float32).reshape(3)
+    t = np.linspace(0.0, 1.0, max(int(steps), 2), dtype=np.float32)[:, None]
+    points = at + t * delta
+    return stroke(ob, brush, points, radius, strength=strength, spacing=0, **kw)

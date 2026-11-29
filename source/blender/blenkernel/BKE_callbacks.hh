@@ -115,6 +115,9 @@ enum eCbEvent {
   BKE_CB_EVT_BLENDIMPORT_PRE,
   BKE_CB_EVT_BLENDIMPORT_POST,
   BKE_CB_EVT_EXIT_PRE,
+  /* Claude: sculpt stroke start/finish, string argument "key=value;...". */
+  BKE_CB_EVT_SCULPT_STROKE_PRE,
+  BKE_CB_EVT_SCULPT_STROKE_POST,
   BKE_CB_EVT_TOT,
 };
 

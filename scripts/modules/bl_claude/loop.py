@@ -164,11 +164,13 @@ def _shot(eye_dir, center, half, size, label=None):
     shading, was = space.shading, {}
     painted = any(o.type == 'MESH' and not o.hide_get() and o.data.color_attributes.get("Color")
                   for o in bpy.context.view_layer.objects if o is not None)
+    k = 0.45 if painted else 1.0       # Painted models: lighter creases, so the colours stay true.
     for key, value in (("light", 'STUDIO'), ("color_type", 'VERTEX' if painted else 'SINGLE'),
                        ("single_color", (0.8, 0.8, 0.8)),
-                       ("show_cavity", True), ("cavity_type", 'BOTH'), ("cavity_ridge_factor", 1.2),
-                       ("cavity_valley_factor", 1.4), ("curvature_ridge_factor", 1.2),
-                       ("curvature_valley_factor", 1.4), ("show_shadows", True), ("shadow_intensity", 0.35)):
+                       ("show_specular_highlight", not painted), ("show_cavity", True), ("cavity_type", 'BOTH'), ("cavity_ridge_factor", 1.2 * k),
+                       ("cavity_valley_factor", 1.4 * k), ("curvature_ridge_factor", 1.2 * k),
+                       ("curvature_valley_factor", 1.4 * k), ("show_shadows", True),
+                       ("shadow_intensity", 0.35 * k)):
         try:
             was[key] = getattr(shading, key)
             if key == "single_color":
@@ -176,6 +178,13 @@ def _shot(eye_dir, center, half, size, label=None):
             setattr(shading, key, value)
         except Exception:
             was.pop(key, None)
+    # Colours as painted: the scene's film look (AgX, Filmic) would grey and darken them.
+    vs = bpy.context.scene.view_settings
+    film = (vs.view_transform, vs.look)
+    try:
+        vs.view_transform, vs.look = 'Standard', 'None'
+    except Exception:
+        pass
     try:
         with bpy.context.temp_override(window=win, area=area, region=region):
             off.draw_view3d(bpy.context.scene, bpy.context.view_layer, space, region,
@@ -201,6 +210,10 @@ def _shot(eye_dir, center, half, size, label=None):
         if px.max() > 1.5:
             px /= 255.0
     finally:
+        try:
+            vs.view_transform, vs.look = film
+        except Exception:
+            pass
         space.overlay.show_overlays = overlays
         for key, value in was.items():
             try:

@@ -110,6 +110,8 @@ def sheet(found, size=200, columns=4):
     import tempfile
     import numpy as np
     from . import loop
+    if not found:
+        raise ValueError("no candidates to show: the search found nothing, try fewer or broader words")
     tmp = tempfile.mkdtemp(prefix="bl_claude_ref_")
     keep = list(loop._refs)
     rows = []

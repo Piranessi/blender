@@ -12,6 +12,9 @@ undone by loop.undo() like any other attempt. Each call is one big action to gla
     gradient(ob, top, bottom)        -> two colours blended by height, or by="facing" for a pale belly
     speckle(ob, color, region)       -> broken-up patches or streaks of a second colour
     dab(ob, at, radius, color)       -> a round spot: eye, nose, ear tip, tail tip
+    project(ob, photo, box, view)    -> the photo itself laid onto the model from one side
+    cutout(photo, box, pins)         -> picture of which part of the photo counts as the animal
+    adjust(ob, brightness, saturation, contrast) -> tune what is painted, by eye
     texture(ob, size=1024)           -> UV unwrap, bake the colour to an image, set up the material
 
 Colours are "#rrggbb" or (r, g, b) in 0..1, as you would read them off a photo. Region names
@@ -239,11 +242,228 @@ def palette(photo, n=5, box=None):
     return [(_hex(mid[k]), round(float(share[k]), 2)) for k in np.argsort(-share)]
 
 
-def texture(ob, size=1024, path=None):
+def adjust(ob, brightness=1.0, saturation=1.0, contrast=1.0, region=None, soften=3):
+    """Tune the colour already on the model by eye: 1.0 leaves a setting alone.
+
+    Photos are often duller than they look (fur in shade, grey light). saturation=1.4 and
+    brightness=1.15 after a project() is a common fix. Put two or three settings on a sheet.
+    """
+    ob = _object(ob)
+    attr, a = _get(ob)
+    c = np.where(a[:, :3] <= 0.0031308, a[:, :3] * 12.92, 1.055 * np.clip(a[:, :3], 0, None) ** (1 / 2.4) - 0.055)
+    grey = c.mean(1, keepdims=True)
+    c = grey + (c - grey) * saturation
+    c = (c - 0.5) * contrast + 0.5
+    c = np.clip(c * brightness, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    return _blend(ob, lin, _mask(ob, region, soften))
+
+
+def _cutout(px, box, spots=()):
+    """Which photo pixels are the animal: 1 animal, 0 background, soft at the edge.
+
+    Background is learned from outside the box, the animal from the middle of the box and from
+    around any pinned features; each pixel goes to whichever it resembles more, and specks
+    (grass blades over fur, fur-coloured dirt) are then cleaned away.
+    """
+    h, w = px.shape[:2]
+
+    def feat(c):         # Colour plus hue, so dark grass is still unlike dark fur.
+        tot = c.sum(-1, keepdims=True) + 0.05
+        return np.concatenate([c, c / tot * 1.5], axis=-1)
+
+    def model(samples, k=5):
+        samples = samples[:: max(len(samples) // 6000, 1)]
+        mid = samples[np.random.default_rng(0).choice(len(samples), k, replace=False)].copy()
+        for _ in range(10):
+            lab = np.argmin(((samples[:, None] - mid[None]) ** 2).sum(2), axis=1)
+            for i in range(k):
+                if (lab == i).any():
+                    mid[i] = samples[lab == i].mean(0)
+        return mid
+
+    f = feat(px)
+    ys, xs = np.mgrid[0:h, 0:w]
+    x0, y0, x1, y1 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+    out = (xs < x0) | (xs > x1) | (ys < y0) | (ys > y1)
+    core = (np.abs(xs - (x0 + x1) / 2) < (x1 - x0) * 0.2) & (np.abs(ys - (y0 + y1) / 2) < (y1 - y0) * 0.2)
+    for sx_, sy_ in spots:
+        core |= (xs - sx_ * w) ** 2 + (ys - sy_ * h) ** 2 < (0.025 * max(w, h)) ** 2
+    if out.sum() < 50 or core.sum() < 50:
+        return np.ones((h, w), np.float32)
+    flat = f.reshape(-1, f.shape[-1])
+    dist = lambda mid: np.sqrt(((flat[:, None] - mid[None]) ** 2).sum(2)).min(1).reshape(h, w)
+    m = (dist(model(f[core])) < dist(model(f[out]))).astype(np.float32)
+    m[out] = 0.0
+    for _ in range(3):                               # Clean specks, soften the edge.
+        m = np.clip((_box(m, max(int(max(w, h) * 0.006), 1)) - 0.5) * 4.0 + 0.5, 0.0, 1.0).astype(np.float32)
+    return m
+
+
+def _box(m, k):
+    """Box blur of a 2D array, radius k pixels."""
+    h, w = m.shape
+    c = np.cumsum(np.cumsum(np.pad(m, k + 1, mode="edge"), 0), 1)
+    return ((c[2 * k + 1:, 2 * k + 1:] - c[:-2 * k - 1, 2 * k + 1:] - c[2 * k + 1:, :-2 * k - 1]
+             + c[:-2 * k - 1, :-2 * k - 1])[:h, :w] / (2 * k + 1) ** 2).astype(np.float32)
+
+
+def cutout(photo, box, pins=None, path=None):
+    """Picture of what project() will treat as the animal in this photo (the rest is dimmed green).
+
+    Look at it before projecting: if grass is kept or fur is lost, move the box or add pins.
+    """
+    from . import loop
+    px = _photo(photo)
+    m = _cutout(px, box, list((pins or {}).values()))[..., None]
+    show = px * m + (px * 0.25 + np.array([0.0, 0.35, 0.0], np.float32)) * (1.0 - m)
+    show = np.concatenate([show, np.ones(show.shape[:2] + (1,), np.float32)], axis=2)[::-1]
+    keep, loop._refs[:] = list(loop._refs), []
+    try:
+        return loop._save([show], path)
+    finally:
+        loop._refs[:] = keep
+
+
+_SIDES = {"right": (1, 0, 0), "left": (-1, 0, 0), "front": (0, -1, 0), "back": (0, 1, 0), "top": (0, 0, 1)}
+
+
+def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, both_sides=True,
+            key=True, soften=3, pins=None, spread=120):
+    """Lay the photo itself onto the model, as if projected from one side.
+
+    box=(x0, y0, x1, y1), 0..1 from the left and from the top, is the animal's outline box in the
+    photo. It is stretched onto the model's outline as seen from `view` ("right", "left", "front",
+    "back", "top", or an eye vector), so the model's pose must roughly match the photo: nose over
+    nose, rump over rump. flip=True mirrors the photo when the animal faces the other way.
+
+    pins={"eye": (x, y), "snout": (x, y), "tail": (x, y)} says where named parts (or 3D points)
+    are in the photo. With two or more pins the photo is shifted, scaled and sheared so those
+    features land on the model's, with the box only as a loose guide. Use pins whenever the
+    pose differs at all from the photo (ears, head angle): without them the eye lands on the cheek.
+
+    both_sides also paints the far side with the same picture (animals are near enough symmetric).
+    Surfaces seen edge-on get little colour, so a second call from another view fills them.
+    key=True removes the background (grass, sky) so it is not painted; cutout(photo, box, pins)
+    shows what will be kept. key=False paints everything in the box.
+    spread carries the projected colour along the surface into what the view could not see
+    (the top of the back, the front of the face from a side photo), so those do not stay a flat
+    strip of base colour. 0 turns it off.
+    Parts the photo does not really show (feet sunk in grass) are best left out of region= and
+    given a plain fill() afterwards.
+    This gives real markings and colour variation in one action. Fix what it misses with fill/dab.
+    """
+    from mathutils import Vector
+    ob = _object(ob)
+    px = _photo(photo)
+    if flip:
+        px = px[:, ::-1]
+    h, w = px.shape[:2]
+    eye = Vector(_SIDES.get(view, view)).normalized()
+    q = eye.to_track_quat('Z', 'Y')
+    right, up = np.array(q @ Vector((1, 0, 0)), np.float32), np.array(q @ Vector((0, 1, 0)), np.float32)
+    co = _world(ob)
+    mask = _mask(ob, region, soften)
+    on = mask > 0.5 if region is not None else np.ones(len(co), bool)
+    sx, sy = co @ right, co @ up
+    u = (sx - sx[on].min()) / max(float(sx[on].max() - sx[on].min()), 1e-9)
+    v = (sy[on].max() - sy) / max(float(sy[on].max() - sy[on].min()), 1e-9)
+    fx, fy = box[0] + u * (box[2] - box[0]), box[1] + v * (box[3] - box[1])
+    if pins and len(pins) >= 2:
+        from . import loop
+        side = co @ np.array(eye, np.float32)
+        src, dst, wt = [], [], []
+        for name, where in pins.items():
+            if isinstance(name, str):
+                sel = loop._weights(ob, name) > 0.5
+                sel &= side >= np.median(side[sel])        # Of a mirrored pair, the one facing the view.
+                src.append((float(np.median(u[sel])), float(np.median(v[sel]))))
+            else:
+                p = np.array(name, np.float32)
+                src.append((float((p @ right - sx[on].min()) / max(float(sx[on].max() - sx[on].min()), 1e-9)),
+                            float((sy[on].max() - p @ up) / max(float(sy[on].max() - sy[on].min()), 1e-9))))
+            dst.append((1.0 - where[0], where[1]) if flip else tuple(where))
+            wt.append(1.0)
+        for cu, cv in ((0, 0), (1, 0), (0, 1), (1, 1)):          # The box, as a loose guide.
+            src.append((cu, cv))
+            dst.append((box[0] + cu * (box[2] - box[0]), box[1] + cv * (box[3] - box[1])))
+            wt.append(0.2)
+        A = np.array([(a, b, 1.0) for a, b in src]) * np.array(wt)[:, None]
+        sol = np.linalg.lstsq(A, np.array(dst) * np.array(wt)[:, None], rcond=None)[0]
+        fx, fy = (np.stack([u, v, np.ones_like(u)], 1) @ sol).T
+    inside = (fx >= 0) & (fx <= 1) & (fy >= 0) & (fy <= 1) & (u >= -0.02) & (u <= 1.02)
+    ix = np.clip((fx * (w - 1)).astype(int), 0, w - 1)
+    iy = np.clip((fy * (h - 1)).astype(int), 0, h - 1)
+    got = px[iy, ix]
+
+    n = np.empty(len(co) * 3, np.float32)
+    ob.data.vertices.foreach_get("normal", n)
+    facing = (n.reshape(-1, 3) @ np.array(ob.matrix_world, np.float32)[:3, :3].T) @ np.array(eye, np.float32)
+    if both_sides:
+        facing = np.abs(facing)
+    t = np.clip((facing - 0.12) / 0.45, 0.0, 1.0) * inside * mask
+
+    sure = np.ones(len(co), bool)        # Photo pixels that are animal, not background.
+    if key:
+        cut = _cutout(px, box, [((1.0 - p[0], p[1]) if flip else p) for p in (pins or {}).values()])
+        m = cut[iy, ix]
+        t = t * m
+        # Only pixels well inside the outline spread: the outline itself is fur mixed with background.
+        sure = _box(cut, max(int(max(w, h) * 0.02), 1))[iy, ix] > 0.97
+
+    lin = np.where(got <= 0.04045, got / 12.92, ((got + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    t = _soften(ob.data, t.astype(np.float32), 1)
+    if spread:
+        me = ob.data
+        e = np.empty(len(me.edges) * 2, np.int32)
+        me.edges.foreach_get("vertices", e)
+        e = e.reshape(-1, 2)
+        nv = len(t)
+        seen = (t > 0.5) & sure
+        # Only clearly seen, clearly animal colour spreads; faint traces of background must not.
+        acc = (np.concatenate([lin * t[:, None], t[:, None]], axis=1) * seen[:, None]).astype(np.float64)
+        fixed = acc.copy()
+        deg = (np.bincount(e[:, 0], minlength=nv) + np.bincount(e[:, 1], minlength=nv) + 1)[:, None]
+        for _ in range(spread):
+            nxt = acc.copy()
+            for k in range(4):
+                nxt[:, k] += np.bincount(e[:, 0], weights=acc[e[:, 1], k], minlength=nv) \
+                    + np.bincount(e[:, 1], weights=acc[e[:, 0], k], minlength=nv)
+            acc = nxt / deg
+            acc[seen] = fixed[seen]                  # What the photo showed stays as it was.
+        reach = acc[:, 3] > 1e-4
+        lin = lin.copy()
+        lin[reach] = (acc[reach, :3] / acc[reach, 3:4]).astype(np.float32)
+        t = np.where(seen, t, 0.0)
+        t = np.maximum(t, reach * mask * np.clip(acc[:, 3] / 0.02, 0.0, 1.0).astype(np.float32))
+    return _blend(ob, lin, t * amount)
+
+
+def _relaxed(me, rounds=20):
+    """Vertex positions with the fine relief smoothed away (for unwrapping only)."""
+    e = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", e)
+    e = e.reshape(-1, 2)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    n = len(co)
+    deg = (np.bincount(e[:, 0], minlength=n) + np.bincount(e[:, 1], minlength=n) + 1)[:, None]
+    for _ in range(rounds):
+        acc = co.copy()
+        for k in range(3):
+            acc[:, k] += np.bincount(e[:, 0], weights=co[e[:, 1], k], minlength=n) \
+                + np.bincount(e[:, 1], weights=co[e[:, 0], k], minlength=n)
+        co = acc / deg
+    return co.astype(np.float32)
+
+
+def texture(ob, size=1024, path=None, redo=False):
     """Give the model UVs and a texture image of its colour, and a material that uses it.
 
-    The mesh is unwrapped (existing UVs are kept), the painted colour is drawn into the image,
-    and the material's base colour is wired to it. This is what an export to a game engine or
+    The mesh is unwrapped (existing UVs are kept unless redo=True), the painted colour is drawn
+    into the image, and the material's base colour is wired to it. The unwrap is worked out on
+    a smoothed copy of the shape, so fur and wrinkles do not shatter it into crumbs. This is what an export to a game engine or
     another program carries. Returns the image path.
     """
     import gpu
@@ -252,18 +472,30 @@ def texture(ob, size=1024, path=None):
     ob = _object(ob)
     me = ob.data
     attr, col = _get(ob)
-    if not me.uv_layers:
-        me.uv_layers.new(name="UVMap")
+    unwrapped = False
+    if redo or not me.uv_layers:
+        if not me.uv_layers:
+            me.uv_layers.new(name="UVMap")
         from .hands import _view3d
         bpy.context.view_layer.objects.active = ob
-        with bpy.context.temp_override(**_view3d()):
-            bpy.ops.object.mode_set(mode='EDIT')
-            try:
-                bpy.ops.mesh.select_all(action='SELECT')
-                bpy.ops.uv.smart_project(island_margin=0.003)
-            finally:
-                bpy.ops.object.mode_set(mode='OBJECT')
+        real = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get("co", real)
+        me.vertices.foreach_set("co", _relaxed(me).ravel())
+        me.update()
+        try:
+            with bpy.context.temp_override(**_view3d()):
+                bpy.ops.object.mode_set(mode='EDIT')
+                try:
+                    bpy.ops.mesh.select_all(action='SELECT')
+                    bpy.ops.uv.smart_project(angle_limit=1.4, island_margin=0.004)
+                finally:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+        finally:
+            ob.data.vertices.foreach_set("co", real)
+            ob.data.update()
         me = ob.data
+        attr, col = _get(ob)
+        unwrapped = True
     me.calc_loop_triangles()
     tri = np.empty(len(me.loop_triangles) * 3, np.int32)
     me.loop_triangles.foreach_get("loops", tri)
@@ -274,7 +506,7 @@ def texture(ob, size=1024, path=None):
     pos = uv.reshape(-1, 2)[tri] * 2.0 - 1.0
     rgba = col[lv[tri]].copy()
     rgba[:, 3] = 1.0
-    back = np.append(col[:, :3].mean(0), 1.0)           # Seams fade to the average colour, not black.
+    back = np.append(col[:, :3].mean(0), 0.0)           # Alpha 0 marks pixels no island covers.
 
     off = gpu.types.GPUOffScreen(size, size, format='RGBA32F')
     try:
@@ -289,9 +521,22 @@ def texture(ob, size=1024, path=None):
                 batch_for_shader(shader, 'TRIS', {"pos": pos.tolist(), "color": rgba.tolist()}).draw(shader)
             buf = fb.read_color(0, 0, size, size, 4, 0, 'FLOAT')
         buf.dimensions = size * size * 4
-        px = np.array(buf, dtype=np.float32)
+        px = np.array(buf, dtype=np.float32).reshape(size, size, 4)
     finally:
         off.free()
+    # Grow every island outward a few pixels so seams never show the background colour.
+    done = px[..., 3] > 0.5
+    for _ in range(8):
+        acc = np.zeros_like(px[..., :3])
+        cnt = np.zeros(px.shape[:2], np.float32)
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+            acc += np.roll(px[..., :3] * done[..., None], (dy, dx), (0, 1))
+            cnt += np.roll(done, (dy, dx), (0, 1))
+        grow = ~done & (cnt > 0)
+        px[grow, :3] = acc[grow] / cnt[grow][:, None]
+        done = done | grow
+    px[..., 3] = 1.0
+    px = px.ravel()
 
     name = ob.name + "_color"
     img = bpy.data.images.get(name)
@@ -318,5 +563,4 @@ def texture(ob, size=1024, path=None):
         me.materials.append(mat)
     else:
         me.materials[0] = mat
-    return dict(image=path, size=size, islands_from="existing UVs" if len(me.uv_layers) > 1 else "smart unwrap",
-                material=mat.name)
+    return dict(image=path, size=size, unwrapped=unwrapped, material=mat.name)

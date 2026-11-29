@@ -29,8 +29,10 @@ Warning: rebuilding the recipe drops sculpting wherever a part moved. Finish the
 **3. Forms.** The shapes that make it this animal and not a toy: muzzle planes, eye sockets and lids, ear cups, haunch and shoulder masses, paws with toes, where the tail joins. One feature per `L.attempt(...)`, zoomed with `focus="<part name>"` (before and after are both shown zoomed there). Anything you are unsure of goes on an `L.sheet({...})` of two or three variants.
 
 **4. Colour, then surface.** Shape plus colour is what reads as real; carved texture adds much less, and heavy carving wrecks the UVs. So colour first, with `C = bl_claude.color`:
-- `C.palette(photo, box=(x0, y0, x1, y1))` with the box on the animal (without it you get grass and sky), or `C.sample(photo, x, y)` for one spot.
-- `C.fill` the base coat, `C.gradient(..., by="facing")` for the pale belly, `C.speckle` to break the coat up (`stretch=(1, 3, 1)` for nose-to-tail streaks), `C.dab` for eyes, nose, ear and tail tips.
+- Start with the photo itself: `C.project(ob, photo, box, view="right", pins={"eye": (x, y), "snout": (x, y), "tail": (x, y)})`. `box` is the animal's outline box in the photo (0..1 from the left and from the top); pins say where named parts are in the photo so features land on features. Look at `C.cutout(photo, box, pins)` first: it shows what counts as animal and what is thrown away as background.
+- One photo covers one side. Use a second photo for the face (`view="front"`, `region=[head parts]`, `both_sides=False`, pin the midpoint between the eyes) and another for the back if you have one. The photos need not be the same individual, or even the same animal.
+- Then tune and patch: `C.adjust(ob, saturation=1.5, brightness=1.1)` (photos are duller than they look), `C.fill` for parts no photo shows (feet in grass, inner ears), `C.dab` for eyes and nose, `C.gradient(..., by="facing")` for a pale belly, `C.speckle` to break up any flat area.
+- `C.palette(photo, box=...)` and `C.sample(photo, x, y)` read single colours off a photo.
 - Colour goes through `L.attempt` and `L.sheet` like any other action, and `L.undo()` removes it.
 - `C.texture(ob)` at the end gives UVs, a texture image and a material.
 Then relief, lightly: `H.flow(...)` lays strokes that follow a direction. Pass a list of parts as `region=` for one continuous coat (one part at a time leaves seams), and `coverage=3` to let the tool pick the stroke count. Keep it shallow: it should catch the light, not look carved. A sculpt left in plain grey is not finished.

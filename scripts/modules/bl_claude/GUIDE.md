@@ -22,6 +22,26 @@ L, H, R, C = bl_claude.loop, bl_claude.hands, bl_claude.reference, bl_claude.col
 - `L`, `H`, `R` are only suggestions; if you already use those names for something else, pick others.
 - Brushes cannot make a mark finer than about 1.5 times the voxel size. At voxel 0.0012 the smallest useful radius is about 2 mm. Finer detail needs a finer voxel in the block-out.
 
+## Made-up subjects (people, creatures): start from a sheet, not from capsules
+
+For anything no photo exists of, do not block out by hand. Ask for a drawing and build from it:
+
+```python
+G, HU = bl_claude.genref, bl_claude.hull
+sheet = G.sheet("elf", "wood elf ranger, slender, long pointed ears, green leather tunic")   # ~1 minute, run outside Blender if you can
+v = HU.views(sheet["path"], kind="humanoid")           # one crop per view; LOOK at them once
+HU.build("Elf", v["front"], v["side"], height=0.18)    # body with the sheet's exact outlines, ~10 s
+HU.paint("Elf", v)                                     # front, side and back projected on, gaps healed
+```
+
+- kinds of sheet: `humanoid` (front, side, back), `creature` (side, front, top), `long` (side over top, for snake-like bodies). People build as `front+side` (the default); four-legged and long animals as `kind="side+top"` with `HU.build(name, v["side"], v["top"], kind="side+top", turn_second=1 if the top view is head-up)`.
+- Keep figures about 0.1 to 0.3 m, like a tabletop miniature. Every tool default is tuned to that size.
+- Whatever overlaps in the first picture cannot be separated: paired legs seen from the side, antlers, wings, a tail behind the legs. Blank those with `erase=[box]` / `erase_second=[box]` (fractions of that crop) and add them back: `HU.slab(ob, v["side"], keep_box, out=, tilt=, hinge=)` for flat things (wings, fins), mirrored `cb.add_part` capsules for legs, horns and tails. `HU.place(ob, picture, x, y)` turns a spot in the picture into model coordinates, so you trace the leg along the drawing.
+- Call `HU.paint` last: adding a part remakes the mesh. Hand-added capsule parts get `C.fill` + `C.speckle`.
+- `pale=True` for see-through wings on a person (they are ignored for the body and for paint; add them as parts).
+- Known limits: the trunk's sides are guessed colour (no picture shows them without the arm in front); faces are a profile ridge with painted features, with no eye sockets; hands are mittens.
+After that, stages 3 and 4 below apply as usual (forms by brush, `C.check`, `C.texture`).
+
 ## The four stages. Do not skip ahead.
 
 **1. Reference.** `found = R.find("barn owl")`, look at `R.sheet(found)`, `R.fetch()` two or three (side, front, a detail), then `R.use([paths])`. From now on every picture shows them on the left. Before building, write down five things the photo shows that you would have got wrong from memory.

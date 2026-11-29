@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+bl_claude.genref: reference sheets made to order, for things no photo exists of.
+
+Asks the Gemini agent CLI (Antigravity's `agy`) for a modeller's turnaround sheet: the same
+subject from front, side and back, straight on, flat light, plain grey background. That is
+exactly what match.outline() and color.project() want: one box per view, nothing to cut away.
+
+    sheet("elf", "wood elf ranger, slender, long pointed ears, green leather tunic")
+    sheet("dragon", "european dragon, ...", kind="creature")
+    -> {"path": ".../references/generated/elf-turnaround.jpg", "views": {"front": box, "side": box, "back": box}}
+
+Takes about a minute and blocks while it waits, so it also runs outside Blender:
+    python3 genref.py elf "wood elf ranger, ..." [humanoid|creature|long]
+No bpy imports here on purpose.
+"""
+
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+AGY = os.path.expanduser("~/.gemini/bin/agy")
+BRAIN = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+OUT = os.path.expanduser("~/claudes-room/references/generated")
+
+_COMMON = ("Orthographic, no perspective, every view at exactly the same scale and standing on the same "
+           "baseline. Realistic proportions, realistic painted style with clear material colours. Flat even "
+           "lighting, no cast shadows, no ground shadow. Plain solid mid-grey background. No text, no labels, "
+           "no props, no weapons, no scenery. Wide 16:9 image.")
+
+KINDS = {
+    # name: (views left to right, layout sentence)
+    "humanoid": (("front", "side", "back"),
+                 "Three full-body views side by side: FRONT view, exact SIDE profile facing left, BACK view. "
+                 "Relaxed A-pose: arms straight, held about 35 degrees away from the body, palms toward the "
+                 "thighs, fingers slightly apart; legs slightly apart; neutral face, mouth closed."),
+    "creature": (("side", "front", "top"),
+                 "Three full-body views side by side: exact SIDE profile facing left, FRONT view, TOP view "
+                 "looking straight down with the head toward the top of the image. Neutral standing pose on "
+                 "all four legs, neck and tail held out fairly straight, mouth closed, wings (if any) half "
+                 "open and held up and back in the side view, spread flat in the top view."),
+    "long": (("side", "top", "front"),
+             "Three views: on the left two thirds, an exact SIDE profile facing left stacked above a TOP view "
+             "looking straight down, both with the whole body stretched out in one gentle shallow wave from "
+             "head to tail tip, not coiled, nothing overlapping; on the right third a FRONT view of the head "
+             "and chest. Mouth closed, legs straight down under the body."),
+}
+
+
+def _split(path, n):
+    """Boxes (x0, y0, x1, y1 as fractions) of the n figures on the sheet, left to right, by background gaps."""
+    try:
+        import numpy as np
+        from PIL import Image
+        px = np.asarray(Image.open(path).convert("RGB"), np.float32) / 255.0
+    except Exception:
+        return [(i / n, 0.0, (i + 1) / n, 1.0) for i in range(n)]
+    bg = np.median(px[:8].reshape(-1, 3), 0)
+    fg = np.abs(px - bg).max(2) > 0.08
+    cols = fg.mean(0) > 0.01
+    runs, start = [], None
+    for i, c in enumerate(list(cols) + [False]):
+        if c and start is None:
+            start = i
+        elif not c and start is not None:
+            runs.append([start, i])
+            start = None
+    gap = px.shape[1] * 0.02                      # Join runs split by a hair-thin gap (between arm and body).
+    merged = []
+    for r in runs:
+        if merged and r[0] - merged[-1][1] < gap:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r)
+    merged = sorted(sorted(merged, key=lambda r: r[0] - r[1])[:n])
+    if len(merged) != n:
+        return [(i / n, 0.0, (i + 1) / n, 1.0) for i in range(n)]
+    h, w = fg.shape
+    out = []
+    for a, b in merged:
+        rows = np.where(fg[:, a:b].any(1))[0]
+        out.append((round(a / w, 3), round(rows.min() / h, 3), round(b / w, 3), round((rows.max() + 1) / h, 3)))
+    return out
+
+
+def sheet(name, description, kind="humanoid", timeout=300):
+    """Ask for a turnaround sheet. Returns its path and the box of each view (for match and color)."""
+    views, layout = KINDS[kind]
+    slug = "".join(c if c.isalnum() else "_" for c in name.lower())
+    stem = "%s_turnaround_%d" % (slug, os.getpid())
+    prompt = ("Generate exactly one image, named %s. Do not ask questions; reply with only the saved path. "
+              "The image is a turnaround sheet for a 3D modeller of: %s. %s %s" % (stem, description, layout, _COMMON))
+    os.makedirs(OUT, exist_ok=True)
+    work = os.path.join(OUT, ".work_" + slug)
+    os.makedirs(work, exist_ok=True)
+    began = time.time()
+    with open(os.devnull) as null:
+        subprocess.run([AGY, "--mode", "accept-edits", "--print-timeout", "%ds" % timeout, "-p", prompt],
+                       cwd=work, stdin=null, capture_output=True, text=True, timeout=timeout + 60)
+    found = [p for p in glob.glob(os.path.join(BRAIN, "*", slug + "*turnaround*.*"))
+             if os.path.getmtime(p) >= began - 2 and p.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+    shutil.rmtree(work, ignore_errors=True)
+    if not found:
+        raise RuntimeError("no image came back for %r; run again, or check that `agy` is signed in" % name)
+    src = max(found, key=os.path.getmtime)        # A later one is the generator's own cleaned-up retry.
+    path = os.path.join(OUT, "%s-turnaround%s" % (slug, os.path.splitext(src)[1]))
+    shutil.copyfile(src, path)
+    return dict(path=path, views=dict(zip(views, _split(path, len(views)))), kind=kind)
+
+
+if __name__ == "__main__":
+    import json
+    print(json.dumps(sheet(sys.argv[1], sys.argv[2], *(sys.argv[3:4]))))

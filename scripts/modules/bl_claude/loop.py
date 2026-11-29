@@ -440,6 +440,8 @@ def glance(ob=None, views=("iso",), size=256, isolate=True, path=None, focus=Non
     with _Isolate(ob, isolate):
         panels = []
         for v in views:
+            if isinstance(v, str) and v not in _VIEWS:
+                raise KeyError("no view %r; views are: %s (or an eye vector)" % (v, ", ".join(_VIEWS)))
             eye = _VIEWS.get(v, v)
             center, half = zoom or ((lo + hi) / 2, _fit(eye, lo, hi))
             panels.append(_shot(eye, center, half, size, label=v if isinstance(v, str) else None))

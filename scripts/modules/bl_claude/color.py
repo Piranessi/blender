@@ -261,7 +261,7 @@ def adjust(ob, brightness=1.0, saturation=1.0, contrast=1.0, region=None, soften
     return _blend(ob, lin, _mask(ob, region, soften))
 
 
-def _cutout(px, box, spots=()):
+def _cutout(px, box, spots=(), pale=False):
     """Which photo pixels are the animal: 1 animal, 0 background, soft at the edge.
 
     Background is learned from outside the box, the animal from the middle of the box and from
@@ -293,6 +293,13 @@ def _cutout(px, box, spots=()):
         core |= (xs - sx_ * w) ** 2 + (ys - sy_ * h) ** 2 < (0.025 * max(w, h)) ** 2
     if out.sum() < 50 or core.sum() < 50:
         return np.ones((h, w), np.float32)
+    if px[out].std(0).max() < 0.04:                  # Plain backdrop (a drawn sheet): no guessing needed.
+        m = _plain(px, np.median(px[out], 0))
+        if pale:
+            m &= _box((~_pale(px, np.median(px[out], 0))).astype(np.float32), 3) > 0.6
+        m = m.astype(np.float32)
+        m[out] = 0.0
+        return np.clip((_box(m, 1) - 0.5) * 4.0 + 0.5, 0.0, 1.0).astype(np.float32)
     flat = f.reshape(-1, f.shape[-1])
     dist = lambda mid: np.sqrt(((flat[:, None] - mid[None]) ** 2).sum(2)).min(1).reshape(h, w)
     m = (dist(model(f[core])) < dist(model(f[out]))).astype(np.float32)
@@ -300,6 +307,31 @@ def _cutout(px, box, spots=()):
     for _ in range(3):                               # Clean specks, soften the edge.
         m = np.clip((_box(m, max(int(max(w, h) * 0.006), 1)) - 0.5) * 4.0 + 0.5, 0.0, 1.0).astype(np.float32)
     return m
+
+
+def _pale(px, bg):
+    """Whitish see-through things on a sheet (insect wings): little colour, lighter than the backdrop."""
+    return ((px.max(2) - px.min(2)) < 0.1) & (px.mean(2) > float(np.mean(bg)))
+
+
+def _plain(px, bg, tol=0.07):
+    """Figure on a plain backdrop: everything the backdrop colour cannot reach from the border.
+    Grey armour or a white beard on a grey sheet stays part of the figure, as long as it has an outline."""
+    like = np.abs(px - bg).max(2) <= tol
+    h, w = like.shape
+    reach = np.zeros_like(like)
+    reach[0], reach[-1], reach[:, 0], reach[:, -1] = like[0], like[-1], like[:, 0], like[:, -1]
+    for _ in range(60):
+        before = int(reach.sum())
+        for axis in (1, 0):
+            a, r = (like, reach) if axis == 1 else (like.T, reach.T)
+            ids = np.cumsum(~a, axis=1) + np.arange(a.shape[0])[:, None] * (a.shape[1] + 1)
+            hit = np.zeros(int(ids.max()) + 1, bool)
+            hit[ids[r]] = True
+            r |= a & hit[ids]
+        if int(reach.sum()) == before:
+            break
+    return ~reach
 
 
 def _box(m, k):
@@ -372,7 +404,7 @@ def _align(ob, box, view="right", flip=False, region=None, pins=None, soften=3):
 
 
 def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, both_sides=True,
-            key=True, soften=3, pins=None, spread=120):
+            key=True, soften=3, pins=None, spread=120, occlude=True, pale=False):
     """Lay the photo itself onto the model, as if projected from one side.
 
     box=(x0, y0, x1, y1), 0..1 from the left and from the top, is the animal's outline box in the
@@ -392,6 +424,8 @@ def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, b
     spread carries the projected colour along the surface into what the view could not see
     (the top of the back, the front of the face from a side photo), so those do not stay a flat
     strip of base colour. 0 turns it off.
+    occlude: surfaces hidden behind another part from this view (ribs behind an arm) are skipped.
+    pale: on a drawn sheet, do not paint whitish see-through things (wings lying over the body).
     Parts the photo does not really show (feet sunk in grass) are best left out of region= and
     given a plain fill() afterwards.
     This gives real markings and colour variation in one action. Fix what it misses with fill/dab.
@@ -415,10 +449,24 @@ def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, b
     if both_sides:
         facing = np.abs(facing)
     t = np.clip((facing - 0.12) / 0.45, 0.0, 1.0) * inside * mask
+    if occlude:                          # Not through an arm onto the ribs behind it.
+        from mathutils.bvhtree import BVHTree
+        tree = BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get())
+        loc = np.empty(len(co) * 3, np.float32)
+        ob.data.vertices.foreach_get("co", loc)
+        loc = loc.reshape(-1, 3)
+        ray = np.array(ob.matrix_world.inverted().to_3x3() @ eye, np.float32)
+        ray /= np.linalg.norm(ray)
+        far = (n.reshape(-1, 3) @ ray) < 0
+        step = float(np.ptp(loc, 0).max()) * 0.004
+        for i in np.where(t > 0.01)[0]:
+            d = -ray if far[i] else ray
+            if tree.ray_cast(Vector(loc[i] + d * step), Vector(d))[0] is not None:
+                t[i] = 0.0
 
     sure = np.ones(len(co), bool)        # Photo pixels that are animal, not background.
     if key:
-        cut = _cutout(px, box, [((1.0 - p[0], p[1]) if flip else p) for p in (pins or {}).values()])
+        cut = _cutout(px, box, [((1.0 - p[0], p[1]) if flip else p) for p in (pins or {}).values()], pale)
         m = cut[iy, ix]
         t = t * m
         # Only pixels well inside the outline spread: the outline itself is fur mixed with background.
@@ -462,6 +510,53 @@ def _cover(ob, t):
     old = np.empty(len(me.vertices), np.float32)
     attr.data.foreach_get("value", old)
     attr.data.foreach_set("value", np.maximum(old, t.astype(np.float32)))
+
+
+def heal(ob, rounds=25, below=0.5):
+    """Colour everything no photo reached from the nearest photo-coloured surface around it.
+
+    Use after the last project(): insides of legs, under the chin, under the arms. It flows
+    along the surface, so a gap takes the colour of its own edges. check() afterwards still
+    shows these places in magenta: they are guessed, not seen."""
+    ob = _object(ob)
+    me = ob.data
+    attr, col = _get(ob)
+    cov = me.attributes.get("claude_photo")
+    if cov is None:
+        raise ValueError("nothing has been projected onto %s yet" % ob.name)
+    t = np.empty(len(me.vertices), np.float32)
+    cov.data.foreach_get("value", t)
+    seen = t >= below
+    e = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", e)
+    e = e.reshape(-1, 2)
+    nv = len(t)
+    if not seen.any():
+        raise ValueError("no photo-coloured surface on %s to heal from" % ob.name)
+    from mathutils.kdtree import KDTree
+    co = np.empty(nv * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    src = np.where(seen)[0]
+    kd = KDTree(len(src))
+    for j, i in enumerate(src):
+        kd.insert(co[i], j)
+    kd.balance()
+    got = ~seen
+    for i in np.where(got)[0]:                       # Start from the nearest seen colour, however far.
+        col[i, :3] = col[src[kd.find(co[i])[1]], :3]
+    deg = (np.bincount(e[:, 0], minlength=nv) + np.bincount(e[:, 1], minlength=nv) + 1)[:, None]
+    rgb = col[:, :3].astype(np.float64)
+    for _ in range(rounds):                          # Then let it even out along the surface.
+        nxt = rgb.copy()
+        for k in range(3):
+            nxt[:, k] += np.bincount(e[:, 0], weights=rgb[e[:, 1], k], minlength=nv) \
+                + np.bincount(e[:, 1], weights=rgb[e[:, 0], k], minlength=nv)
+        nxt /= deg
+        rgb[got] = nxt[got]
+    col[:, :3] = rgb.astype(np.float32)
+    _put(ob, attr, col)
+    return "%d of %d vertices healed" % (int(got.sum()), nv)
 
 
 def check(ob, size=300, path=None):

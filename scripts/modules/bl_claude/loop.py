@@ -7,6 +7,7 @@ picture (a PNG path to read), not numbers to reason about.
 
     review(ob)                      -> inspection sheet: all sides plus a labelled close-up of every part
     parts(ob)                       -> the part names you can pass as focus= or region=
+    where(picture, x, y)            -> what is at a spot in a saved picture: 3D point and part, or photo x, y
     glance(ob)                      -> picture of the object as it is
     attempt(ob, action, label)      -> runs action(ob); picture = before | after | close-up
     keep() / undo()                 -> decide about the last attempt
@@ -39,11 +40,15 @@ _last = {}     # State of the last attempt().
 _sheet = {}    # State of the last sheet().
 _count = [0]
 _refs = []     # Reference photos as float arrays (rows bottom-up), shown first in every picture.
+_ref_paths = []
+_meta = {}     # id(panel array) -> what that panel shows, so a saved picture can be pointed into.
+_shooting = [None]
 
 
 def set_reference(paths=None):
     """Photos to show at the left of every picture. A path, a list of paths, or None to clear."""
     _refs.clear()
+    _ref_paths.clear()
     if not paths:
         return "no reference"
     for path in ([paths] if isinstance(paths, str) else paths):
@@ -53,6 +58,7 @@ def set_reference(paths=None):
             px = np.empty(w * h * 4, np.float32)
             img.pixels.foreach_get(px)
             _refs.append(px.reshape(h, w, 4).copy())
+            _ref_paths.append(path)
         finally:
             bpy.data.images.remove(img)
     return "%d reference(s)" % len(_refs)
@@ -60,7 +66,7 @@ def set_reference(paths=None):
 
 def _ref_panels(size):
     panels = []
-    for px in _refs:
+    for i, px in enumerate(_refs):
         h, w = px.shape[:2]
         scale = size / max(w, h)
         nw, nh = max(int(w * scale), 1), max(int(h * scale), 1)
@@ -70,6 +76,7 @@ def _ref_panels(size):
         canvas[y0:y0 + nh, x0:x0 + nw] = small
         canvas[..., 3] = 1.0
         panels.append(canvas)
+        _meta[id(canvas)] = dict(kind="photo", photo=_ref_paths[i] if i < len(_ref_paths) else None, w=w, h=h)
     return panels
 
 
@@ -222,19 +229,29 @@ def _shot(eye_dir, center, half, size, label=None):
                 pass
         off.free()
     px[..., 3] = 1.0
+    _meta[id(px)] = dict(kind="view", object=_shooting[0], label=label, eye=[float(v) for v in eye_dir],
+                         center=[float(v) for v in center], half=float(half))
     return px
 
 
-def _save(panels, path=None):
-    """Panels side by side with a thin gap, written as a PNG. Returns the path."""
+def _save(panels, path=None, placed=None):
+    """Panels side by side with a thin gap, written as a PNG. Returns the path.
+
+    A small .json beside the PNG records what each panel shows; where() reads it.
+    """
+    import json
     os.makedirs(_OUT, exist_ok=True)
     h = panels[0].shape[0]
-    panels = _ref_panels(h) + list(panels)
+    if placed is None:
+        panels = _ref_panels(h) + list(panels)
+        placed = [(p, i * (h + 4), 0, h) for i, p in enumerate(panels)]
     gap = np.ones((h, 4, 4), np.float32)
     strip = [panels[0]]
     for p in panels[1:]:
         strip += [gap, p]
     px = np.concatenate(strip, axis=1)
+    cells = [dict(_meta.get(id(p), {"kind": "other"}), x=int(x), y=int(y), size=int(sz)) for p, x, y, sz in placed]
+    _meta.clear()
     if path is None:
         _count[0] += 1
         path = os.path.join(_OUT, "look_%03d.png" % _count[0])
@@ -246,7 +263,57 @@ def _save(panels, path=None):
         img.save()
     finally:
         bpy.data.images.remove(img)
+    try:
+        with open(path + ".json", "w") as f:
+            json.dump(dict(width=int(px.shape[1]), height=int(px.shape[0]), cells=cells), f)
+    except OSError:
+        pass
     return path
+
+
+def where(picture, x, y):
+    """Point at a spot in a saved picture and get back what is there.
+
+    x, y are fractions of the whole picture (0..1 from the left, from the top), so they hold
+    however the picture was scaled when you looked at it. On a model panel the answer is the 3D
+    point and the part under it; on a reference photo it is the photo's own x, y (ready to use
+    as a pin or for color.sample). Use this instead of estimating coordinates by eye.
+    """
+    import json
+    with open(picture + ".json") as f:
+        meta = json.load(f)
+    px_, py_ = x * meta["width"], y * meta["height"]
+    for c in meta["cells"]:
+        if c["x"] <= px_ < c["x"] + c["size"] and c["y"] <= py_ < c["y"] + c["size"]:
+            break
+    else:
+        return dict(kind="gap", note="that spot is between panels")
+    lx, ly = (px_ - c["x"]) / c["size"], (py_ - c["y"]) / c["size"]
+    if c["kind"] == "photo":
+        scale = 1.0 / max(c["w"], c["h"])
+        nw, nh = c["w"] * scale, c["h"] * scale
+        fx, fy = (lx - (1 - nw) / 2) / nw, (ly - (1 - nh) / 2) / nh
+        if not (0 <= fx <= 1 and 0 <= fy <= 1):
+            return dict(kind="photo", photo=c["photo"], note="outside the photo (the dark border)")
+        return dict(kind="photo", photo=c["photo"], x=round(fx, 3), y=round(fy, 3))
+    if c["kind"] != "view" or not c.get("object") or c["object"] not in bpy.data.objects:
+        return dict(kind=c["kind"], note="nothing to point at in this panel")
+    ob = bpy.data.objects[c["object"]]
+    eye = Vector(c["eye"]).normalized()
+    q = eye.to_track_quat('Z', 'Y')
+    origin = Vector(c["center"]) + (q @ Vector((1, 0, 0))) * ((lx * 2 - 1) * c["half"]) \
+        + (q @ Vector((0, 1, 0))) * ((1 - ly * 2) * c["half"]) + eye * (c["half"] * 4 + 1)
+    inv = ob.matrix_world.inverted()
+    hit, loc, _n, face = ob.ray_cast(inv @ origin, inv.to_3x3() @ (-eye))
+    if not hit:
+        return dict(kind="view", label=c.get("label"), object=ob.name, note="background, not the model")
+    vert = ob.data.polygons[face].vertices[0]
+    best, name = 0.0, None
+    for a in ob.data.attributes:
+        if a.name.startswith("R_") and a.data[vert].value > best:
+            best, name = a.data[vert].value, a.name[2:]
+    return dict(kind="view", label=c.get("label"), object=ob.name, part=name,
+                point=[round(v, 4) for v in ob.matrix_world @ loc])
 
 
 def _grid(panels, columns):
@@ -268,7 +335,8 @@ def _grid(panels, columns):
     grid = rows[-1]                      # Image memory is bottom-up: last row goes first.
     for row in reversed(rows[:-1]):
         grid = np.concatenate([grid, line, row], axis=0)
-    return grid
+    placed = [(p, (i % columns) * (size + 4), (i // columns) * (size + 4), size) for i, p in enumerate(panels)]
+    return grid, placed
 
 
 def review(ob=None, size=256, columns=4, parts=None, path=None, isolate=True):
@@ -279,6 +347,7 @@ def review(ob=None, size=256, columns=4, parts=None, path=None, isolate=True):
     lumpy parts show. Returns the picture path and the panel order.
     """
     ob = _object(ob)
+    _shooting[0] = ob.name
     bpy.context.view_layer.update()
     names = list(parts) if parts else sorted(a.name[2:] for a in ob.data.attributes if a.name.startswith("R_"))
     lo, hi = _bounds(ob)
@@ -317,15 +386,14 @@ def review(ob=None, size=256, columns=4, parts=None, path=None, isolate=True):
             panels.append(_shot(tuple(n), (plo + phi) / 2,
                                 max(float(np.linalg.norm(phi - plo)) * 0.75, half * 0.2), size, label=name))
             order.append(name)
-    refs, _refs[:] = list(_refs), []
+    refs = list(_refs)
+    if refs:
+        panels = _ref_panels(size) + panels
+        order = ["reference"] * len(refs) + order
+    grid, placed = _grid(panels, columns)
+    _refs[:] = []
     try:
-        grid = _grid(_ref_panels(size) * 0 + panels, columns) if not refs else None
-        if refs:
-            _refs[:] = refs
-            grid = _grid(_ref_panels(size) + panels, columns)
-            order = ["reference"] * len(refs) + order
-            _refs[:] = []
-        out = _save([grid], path)
+        out = _save([grid], path, placed=placed)
     finally:
         _refs[:] = refs
     return dict(picture=out, panels=order, columns=columns)
@@ -365,6 +433,7 @@ def _frame(ob, mesh=None):
 def glance(ob=None, views=("iso",), size=256, isolate=True, path=None, focus=None, radius=None):
     """Picture of the object from one or more named views (or eye-direction vectors)."""
     ob = _object(ob)
+    _shooting[0] = ob.name
     bpy.context.view_layer.update()
     zoom = _focus(ob, focus, radius)
     lo, hi = _bounds(ob)
@@ -422,6 +491,7 @@ def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=Non
     ob = _object(ob)
     if ob.mode != 'OBJECT':
         raise RuntimeError("attempt() needs the object in Object Mode")
+    _shooting[0] = ob.name
     _focus(ob, focus, radius)          # A bad focus name fails here, before anything changes.
     if _last:
         keep()
@@ -431,6 +501,10 @@ def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=Non
     except Exception:
         _restore(ob, before)
         raise
+    if len(before.vertices) != len(ob.data.vertices) and before.color_attributes.get("Color") \
+            and not ob.data.color_attributes.get("Color"):
+        from . import color                      # A rebuild made a new mesh: bring the paint along.
+        color.carry(ob, before)
     bpy.context.view_layer.update()
     eye, zoom, info = _change_view(ob, before, ob.data)
     if view is not None:
@@ -491,6 +565,7 @@ def sheet(ob, variants, size=224, isolate=True, view=None, focus=None, radius=No
     ob = _object(ob)
     if ob.mode != 'OBJECT':
         raise RuntimeError("sheet() needs the object in Object Mode")
+    _shooting[0] = ob.name
     if _last:
         keep()
     pick(None)

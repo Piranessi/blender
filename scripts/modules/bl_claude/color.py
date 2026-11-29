@@ -14,6 +14,8 @@ undone by loop.undo() like any other attempt. Each call is one big action to gla
     dab(ob, at, radius, color)       -> a round spot: eye, nose, ear tip, tail tip
     project(ob, photo, box, view)    -> the photo itself laid onto the model from one side
     cutout(photo, box, pins)         -> picture of which part of the photo counts as the animal
+    check(ob)                        -> what no photo reached and what is still flat, per part, with a picture
+    carry(ob, old_mesh)              -> bring the paint onto a rebuilt mesh (loop.attempt does it for you)
     adjust(ob, brightness, saturation, contrast) -> tune what is painted, by eye
     texture(ob, size=1024)           -> UV unwrap, bake the colour to an image, set up the material
 
@@ -328,6 +330,47 @@ def cutout(photo, box, pins=None, path=None):
 _SIDES = {"right": (1, 0, 0), "left": (-1, 0, 0), "front": (0, -1, 0), "back": (0, 1, 0), "top": (0, 0, 1)}
 
 
+def _align(ob, box, view="right", flip=False, region=None, pins=None, soften=3):
+    """How the photo sits on the model from one view.
+
+    u, v: each vertex in the model's own outline box seen from the view (0..1, v downward).
+    sol: the map from (u, v, 1) to photo x, y. fx, fy: each vertex's place in the photo.
+    """
+    from mathutils import Vector
+    eye = Vector(_SIDES.get(view, view)).normalized()
+    q = eye.to_track_quat('Z', 'Y')
+    right, up = np.array(q @ Vector((1, 0, 0)), np.float32), np.array(q @ Vector((0, 1, 0)), np.float32)
+    co = _world(ob)
+    mask = _mask(ob, region, soften)
+    on = mask > 0.5 if region is not None else np.ones(len(co), bool)
+    sx, sy = co @ right, co @ up
+    x0, xs = float(sx[on].min()), max(float(sx[on].max() - sx[on].min()), 1e-9)
+    y1, ys = float(sy[on].max()), max(float(sy[on].max() - sy[on].min()), 1e-9)
+    u, v = (sx - x0) / xs, (y1 - sy) / ys
+    src = [(0, 0), (1, 0), (0, 1), (1, 1)]
+    dst = [(box[0] + cu * (box[2] - box[0]), box[1] + cv * (box[3] - box[1])) for cu, cv in src]
+    wt = [1.0] * 4
+    if pins and len(pins) >= 2:
+        from . import loop
+        side = co @ np.array(eye, np.float32)
+        wt = [0.2] * 4                                   # With pins, the box is only a loose guide.
+        for name, where in pins.items():
+            if isinstance(name, str):
+                sel = loop._weights(ob, name) > 0.5
+                sel &= side >= np.median(side[sel])      # Of a mirrored pair, the one facing the view.
+                src.append((float(np.median(u[sel])), float(np.median(v[sel]))))
+            else:
+                p = np.array(name, np.float32)
+                src.append((float((p @ right - x0) / xs), float((y1 - p @ up) / ys)))
+            dst.append((1.0 - where[0], where[1]) if flip else tuple(where))
+            wt.append(1.0)
+    A = np.array([(a, b, 1.0) for a, b in src]) * np.array(wt)[:, None]
+    sol = np.linalg.lstsq(A, np.array(dst) * np.array(wt)[:, None], rcond=None)[0]
+    fx, fy = (np.stack([u, v, np.ones_like(u)], 1) @ sol).T
+    return dict(eye=eye, right=right, up=up, co=co, mask=mask, on=on, u=u, v=v, fx=fx, fy=fy, sol=sol,
+                span=(xs, ys))
+
+
 def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, both_sides=True,
             key=True, soften=3, pins=None, spread=120):
     """Lay the photo itself onto the model, as if projected from one side.
@@ -359,38 +402,8 @@ def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, b
     if flip:
         px = px[:, ::-1]
     h, w = px.shape[:2]
-    eye = Vector(_SIDES.get(view, view)).normalized()
-    q = eye.to_track_quat('Z', 'Y')
-    right, up = np.array(q @ Vector((1, 0, 0)), np.float32), np.array(q @ Vector((0, 1, 0)), np.float32)
-    co = _world(ob)
-    mask = _mask(ob, region, soften)
-    on = mask > 0.5 if region is not None else np.ones(len(co), bool)
-    sx, sy = co @ right, co @ up
-    u = (sx - sx[on].min()) / max(float(sx[on].max() - sx[on].min()), 1e-9)
-    v = (sy[on].max() - sy) / max(float(sy[on].max() - sy[on].min()), 1e-9)
-    fx, fy = box[0] + u * (box[2] - box[0]), box[1] + v * (box[3] - box[1])
-    if pins and len(pins) >= 2:
-        from . import loop
-        side = co @ np.array(eye, np.float32)
-        src, dst, wt = [], [], []
-        for name, where in pins.items():
-            if isinstance(name, str):
-                sel = loop._weights(ob, name) > 0.5
-                sel &= side >= np.median(side[sel])        # Of a mirrored pair, the one facing the view.
-                src.append((float(np.median(u[sel])), float(np.median(v[sel]))))
-            else:
-                p = np.array(name, np.float32)
-                src.append((float((p @ right - sx[on].min()) / max(float(sx[on].max() - sx[on].min()), 1e-9)),
-                            float((sy[on].max() - p @ up) / max(float(sy[on].max() - sy[on].min()), 1e-9))))
-            dst.append((1.0 - where[0], where[1]) if flip else tuple(where))
-            wt.append(1.0)
-        for cu, cv in ((0, 0), (1, 0), (0, 1), (1, 1)):          # The box, as a loose guide.
-            src.append((cu, cv))
-            dst.append((box[0] + cu * (box[2] - box[0]), box[1] + cv * (box[3] - box[1])))
-            wt.append(0.2)
-        A = np.array([(a, b, 1.0) for a, b in src]) * np.array(wt)[:, None]
-        sol = np.linalg.lstsq(A, np.array(dst) * np.array(wt)[:, None], rcond=None)[0]
-        fx, fy = (np.stack([u, v, np.ones_like(u)], 1) @ sol).T
+    al = _align(ob, box, view, flip, region, pins, soften)
+    eye, co, mask, u, fx, fy = al["eye"], al["co"], al["mask"], al["u"], al["fx"], al["fy"]
     inside = (fx >= 0) & (fx <= 1) & (fy >= 0) & (fy <= 1) & (u >= -0.02) & (u <= 1.02)
     ix = np.clip((fx * (w - 1)).astype(int), 0, w - 1)
     iy = np.clip((fy * (h - 1)).astype(int), 0, h - 1)
@@ -435,8 +448,88 @@ def project(ob, photo, box, view="right", flip=False, region=None, amount=1.0, b
         lin = lin.copy()
         lin[reach] = (acc[reach, :3] / acc[reach, 3:4]).astype(np.float32)
         t = np.where(seen, t, 0.0)
+        _cover(ob, np.where(seen, t, 0.0) * amount)
         t = np.maximum(t, reach * mask * np.clip(acc[:, 3] / 0.02, 0.0, 1.0).astype(np.float32))
+    else:
+        _cover(ob, t * amount)
     return _blend(ob, lin, t * amount)
+
+
+def _cover(ob, t):
+    """Remember which vertices got their colour straight from a photo (for check())."""
+    me = ob.data
+    attr = me.attributes.get("claude_photo") or me.attributes.new("claude_photo", 'FLOAT', 'POINT')
+    old = np.empty(len(me.vertices), np.float32)
+    attr.data.foreach_get("value", old)
+    attr.data.foreach_set("value", np.maximum(old, t.astype(np.float32)))
+
+
+def check(ob, size=300, path=None):
+    """What is still wrong with the colour, as a list (worst first) and a picture.
+
+    For every part: how much of it got its colour straight from a photo, and whether it is one
+    flat colour. In the picture, everything no photo reached is tinted magenta. Flat or
+    uncovered is not always a fault (inner ears, soles), but it is where to look next.
+    """
+    from . import loop
+    ob = _object(ob)
+    attr, a = _get(ob)
+    cov = np.zeros(len(a), np.float32)
+    if ob.data.attributes.get("claude_photo"):
+        ob.data.attributes["claude_photo"].data.foreach_get("value", cov)
+    srgb = np.clip(a[:, :3], 0, None) ** (1 / 2.2)
+    rows = []
+    for name in loop.parts(ob):
+        sel = loop._weights(ob, name) > 0.5
+        if not sel.any():
+            continue
+        rows.append(dict(part=name, from_photo=round(float((cov[sel] > 0.3).mean()), 2),
+                         flat=bool(srgb[sel].std(0).mean() < 0.02)))
+    rows.sort(key=lambda r: (r["from_photo"], not r["flat"]))
+    keep = a.copy()
+    miss = (cov < 0.3)[:, None]
+    a[:, :3] = np.where(miss, a[:, :3] * 0.35 + np.array([0.65, 0.0, 0.55], np.float32), a[:, :3])
+    _put(ob, attr, a)
+    try:
+        pic = loop.glance(ob, views=((1, -0.4, 0.2), "front", (-0.7, 0.8, 0.3), "top"), size=size, path=path)
+    finally:
+        _put(ob, attr, keep)
+    return dict(picture=pic, magenta="no photo reached here", from_photo_overall=round(float((cov > 0.3).mean()), 2),
+                parts=rows)
+
+
+def carry(ob, old_mesh):
+    """Bring the paint from an older mesh of this object onto its new mesh (after a rebuild).
+
+    loop.attempt() does this by itself when an action rebuilds the mesh, so adding or moving a
+    part late no longer costs the colour. The UVs do not survive: run texture(ob, redo=True).
+    """
+    from mathutils import kdtree
+    ob = _object(ob)
+    src = old_mesh.color_attributes.get(NAME)
+    if src is None:
+        return dict(carried=0)
+    n = len(old_mesh.vertices)
+    oc = np.empty(n * 3, np.float32)
+    old_mesh.vertices.foreach_get("co", oc)
+    oc = oc.reshape(-1, 3)
+    kd = kdtree.KDTree(n)
+    for i, p in enumerate(oc):
+        kd.insert(p, i)
+    kd.balance()
+    me = ob.data
+    nc = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", nc)
+    idx = np.fromiter((kd.find(p)[1] for p in nc.reshape(-1, 3)), np.int64, len(me.vertices))
+    col = np.empty(n * 4, np.float32)
+    src.data.foreach_get("color", col)
+    attr, _a = _get(ob)
+    _put(ob, attr, col.reshape(-1, 4)[idx])
+    if old_mesh.attributes.get("claude_photo"):
+        cov = np.empty(n, np.float32)
+        old_mesh.attributes["claude_photo"].data.foreach_get("value", cov)
+        _cover(ob, cov[idx])
+    return dict(carried=len(idx))
 
 
 def _relaxed(me, rounds=20):

@@ -21,6 +21,8 @@ FEATURES = (
     "describe",   # Compact text descriptions of state and of Blender's own API.
     "loop",       # Act, glance at a small picture, keep or undo.
     "color",      # Colour from the photo onto the model, and a UV texture of it.
+    "match",      # Compare the model's outline with the photo's, and pull it into line.
+    "notes",      # What worked, kept between sessions.
     "reference",  # Find openly licensed reference photos and show them beside the sculpt.
 )
 
@@ -28,7 +30,9 @@ _registered = []
 
 
 def guide():
-    """The working method for sculpting with these tools. Read this first."""
+    """The working method for sculpting with these tools. Read this first, then notes.recall().
+
+    CLIENTS.md beside it says how to test a tool on another model."""
     import os
     with open(os.path.join(os.path.dirname(__file__), "GUIDE.md")) as f:
         return f.read()

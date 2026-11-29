@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+bl_claude.loop: act, glance, keep or undo.
+
+The way a person sculpts: use one big tool, look, decide. Each call hands back a small
+picture (a PNG path to read), not numbers to reason about.
+
+    glance(ob)                      -> picture of the object as it is
+    attempt(ob, action, label)      -> runs action(ob); picture = before | after | close-up
+    keep() / undo()                 -> decide about the last attempt
+    sheet(ob, {"a": fn, "b": fn})   -> picture = base | a | b ...; then pick("a") or pick(None)
+
+Actions are callables taking the object, e.g. lambda ob: bl_claude.hands.stroke(ob, ...).
+Needs a GUI window (it renders through a 3D viewport, without changing what the user sees).
+The object must be in Object Mode when called; actions may enter and leave Sculpt Mode.
+"""
+
+import os
+import tempfile
+
+import bpy
+import gpu
+import numpy as np
+from mathutils import Matrix, Vector
+
+_OUT = os.path.join(tempfile.gettempdir(), "bl_claude_loop")
+_last = {}     # State of the last attempt().
+_sheet = {}    # State of the last sheet().
+_count = [0]
+
+
+def _object(ob):
+    if isinstance(ob, str):
+        ob = bpy.data.objects[ob]
+    if ob is None:
+        ob = bpy.context.view_layer.objects.active
+    return ob
+
+
+def _view3d():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                region = next(r for r in area.regions if r.type == 'WINDOW')
+                return win, area, region
+    raise RuntimeError("bl_claude.loop needs a window with a 3D viewport")
+
+
+def _co(mesh):
+    a = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", a)
+    return a.reshape(-1, 3)
+
+
+def _bounds(ob, mesh=None):
+    co = _co(mesh or ob.data)
+    m = np.array(ob.matrix_world, np.float32)
+    w = co @ m[:3, :3].T + m[:3, 3]
+    return w.min(0), w.max(0)
+
+
+def _shot(eye_dir, center, half, size):
+    """One square picture, orthographic, looking at `center` from `eye_dir`."""
+    win, area, region = _view3d()
+    space = area.spaces.active
+    eye_dir = Vector(eye_dir).normalized()
+    dist = half * 4.0 + 1.0
+    cam = Matrix.Translation(Vector(center) + eye_dir * dist) @ \
+        eye_dir.to_track_quat('Z', 'Y').to_matrix().to_4x4()
+    proj = Matrix.Identity(4)
+    near, far = 0.01, dist * 2.0
+    proj[0][0] = 1.0 / half
+    proj[1][1] = 1.0 / half
+    proj[2][2] = -2.0 / (far - near)
+    proj[2][3] = -(far + near) / (far - near)
+
+    off = gpu.types.GPUOffScreen(size, size)
+    overlays = space.overlay.show_overlays
+    space.overlay.show_overlays = False
+    try:
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            off.draw_view3d(bpy.context.scene, bpy.context.view_layer, space, region,
+                            cam.inverted(), proj, do_color_management=True, draw_background=True)
+        buf = off.texture_color.read()
+        buf.dimensions = size * size * 4
+        px = np.array(buf, dtype=np.float32).reshape(size, size, 4)
+        if px.max() > 1.5:
+            px /= 255.0
+    finally:
+        space.overlay.show_overlays = overlays
+        off.free()
+    px[..., 3] = 1.0
+    return px
+
+
+def _save(panels, path=None):
+    """Panels side by side with a thin gap, written as a PNG. Returns the path."""
+    os.makedirs(_OUT, exist_ok=True)
+    h = panels[0].shape[0]
+    gap = np.ones((h, 4, 4), np.float32)
+    strip = [panels[0]]
+    for p in panels[1:]:
+        strip += [gap, p]
+    px = np.concatenate(strip, axis=1)
+    if path is None:
+        _count[0] += 1
+        path = os.path.join(_OUT, "look_%03d.png" % _count[0])
+    img = bpy.data.images.new("bl_claude_loop", px.shape[1], px.shape[0], alpha=False)
+    try:
+        img.pixels.foreach_set(np.clip(px, 0.0, 1.0).ravel())
+        img.filepath_raw = path
+        img.file_format = 'PNG'
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+    return path
+
+
+class _Isolate:
+    """Hide every other object while a picture is taken."""
+
+    def __init__(self, ob, on):
+        self.ob, self.on, self.hidden = ob, on, []
+
+    def __enter__(self):
+        if self.on:
+            for o in bpy.context.view_layer.objects:
+                if o is not self.ob and not o.hide_get():
+                    o.hide_set(True)
+                    self.hidden.append(o)
+
+    def __exit__(self, *exc):
+        for o in self.hidden:
+            try:
+                o.hide_set(False)
+            except ReferenceError:
+                pass
+
+
+_VIEWS = {"front": (0, -1, 0.12), "back": (0, 1, 0.12), "left": (-1, 0, 0.12), "right": (1, 0, 0.12),
+          "top": (0, -0.2, 1), "iso": (0.6, -1, 0.35)}
+
+
+def _frame(ob, mesh=None):
+    lo, hi = _bounds(ob, mesh)
+    return (lo + hi) / 2, float(np.linalg.norm(hi - lo)) * 0.55
+
+
+def glance(ob=None, views=("iso",), size=256, isolate=True, path=None):
+    """Picture of the object from one or more named views (or eye-direction vectors)."""
+    ob = _object(ob)
+    center, half = _frame(ob)
+    with _Isolate(ob, isolate):
+        panels = [_shot(_VIEWS.get(v, v), center, half, size) for v in views]
+    return _save(panels, path)
+
+
+def _change_view(ob, before, after_mesh):
+    """Where to look from to see what changed, and the close-up frame. None if no change."""
+    if len(before.vertices) != len(after_mesh.vertices):
+        return _VIEWS["iso"], None, dict(changed=None, topology_changed=True)
+    a, b = _co(before), _co(after_mesh)
+    d = np.linalg.norm(b - a, axis=1)
+    moved = d > 1e-6
+    if not moved.any():
+        return _VIEWS["iso"], None, dict(changed=0, max_move_mm=0.0)
+    n = np.empty(len(after_mesh.vertices) * 3, np.float32)
+    after_mesh.vertices.foreach_get("normal", n)
+    m = np.array(ob.matrix_world, np.float32)
+    normal = (n.reshape(-1, 3)[moved] * d[moved, None]).sum(0) @ m[:3, :3].T
+    if np.linalg.norm(normal) < 1e-9:
+        normal = np.array(_VIEWS["iso"], np.float32)
+    # Look from the side the change faces, but always at eye level like a person would: one of
+    # eight directions around the object, slightly from above.
+    angle = np.round(np.arctan2(normal[1], normal[0]) / (np.pi / 4)) * (np.pi / 4) \
+        if np.hypot(normal[0], normal[1]) > 0.2 * np.linalg.norm(normal) else -np.pi / 3
+    eye = np.array([np.cos(angle), np.sin(angle), 0.3], np.float32)
+    w = b[moved] @ m[:3, :3].T + m[:3, 3]
+    lo, hi = w.min(0), w.max(0)
+    zoom = ((lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) * 0.7, 1e-4))
+    info = dict(changed=int(moved.sum()), max_move_mm=round(float(d.max()) * 1000, 2),
+                at=[round(float(v), 3) for v in (lo + hi) / 2])
+    return tuple(eye), zoom, info
+
+
+def _restore(ob, before):
+    """Put the `before` mesh back onto the object and free what it replaces."""
+    if len(before.vertices) == len(ob.data.vertices):
+        ob.data.vertices.foreach_set("co", _co(before).ravel())
+        ob.data.update()
+        bpy.data.meshes.remove(before)
+    else:
+        old, name = ob.data, ob.data.name
+        ob.data = before
+        bpy.data.meshes.remove(old)
+        before.name = name
+
+
+def attempt(ob, action, label="", size=256, isolate=True):
+    """Run action(ob), then return a picture: before | after | close-up of the change."""
+    ob = _object(ob)
+    if ob.mode != 'OBJECT':
+        raise RuntimeError("attempt() needs the object in Object Mode")
+    if _last:
+        keep()
+    before = ob.data.copy()
+    try:
+        result = action(ob)
+    except Exception:
+        _restore(ob, before)
+        raise
+    eye, zoom, info = _change_view(ob, before, ob.data)
+    center, half = _frame(ob)
+    after_mesh = ob.data
+    with _Isolate(ob, isolate):
+        after = _shot(eye, center, half, size)
+        panels = [None, after]
+        if zoom and zoom[1] < half * 0.6:
+            panels.append(_shot(eye, zoom[0], zoom[1], size))
+        ob.data = before
+        bpy.context.view_layer.update()
+        panels[0] = _shot(eye, center, half, size)
+        ob.data = after_mesh
+        bpy.context.view_layer.update()
+    _last.update(ob=ob, before=before, label=label)
+    info.update(label=label, picture=_save(panels), panels="before | after" + (" | close-up" if len(panels) > 2 else ""))
+    if isinstance(result, dict) and "brush" in result:
+        info["brush"] = result["brush"]
+    return info
+
+
+def keep():
+    """Accept the last attempt."""
+    if _last:
+        try:
+            bpy.data.meshes.remove(_last["before"])
+        except ReferenceError:
+            pass
+        label = _last.get("label", "")
+        _last.clear()
+        return "kept " + label
+    return "nothing to keep"
+
+
+def undo():
+    """Throw the last attempt away."""
+    if not _last:
+        return "nothing to undo"
+    _restore(_last["ob"], _last["before"])
+    label = _last.get("label", "")
+    _last.clear()
+    return "undid " + label
+
+
+def sheet(ob, variants, size=224, isolate=True, view=None):
+    """Try each variant from the same starting point. Picture: base | variant 1 | variant 2 ..."""
+    ob = _object(ob)
+    if ob.mode != 'OBJECT':
+        raise RuntimeError("sheet() needs the object in Object Mode")
+    if _last:
+        keep()
+    pick(None)
+    name = ob.data.name
+    base = ob.data
+    results, errors = {}, {}
+    for key, action in variants.items():
+        ob.data = base.copy()
+        try:
+            action(ob)
+            results[key] = ob.data
+        except Exception as ex:
+            errors[key] = str(ex)[:120]
+            junk = ob.data
+            ob.data = base
+            bpy.data.meshes.remove(junk)
+    ob.data = base
+    eye = _VIEWS.get(view, view) if view else None
+    if eye is None:
+        eye = _VIEWS["iso"]
+        for mesh in results.values():
+            e, _zoom, info = _change_view(ob, base, mesh)
+            if info.get("changed"):
+                eye = e
+                break
+    center, half = _frame(ob)
+    panels = []
+    with _Isolate(ob, isolate):
+        bpy.context.view_layer.update()
+        panels.append(_shot(eye, center, half, size))
+        for mesh in results.values():
+            ob.data = mesh
+            bpy.context.view_layer.update()
+            panels.append(_shot(eye, center, half, size))
+        ob.data = base
+        bpy.context.view_layer.update()
+    _sheet.update(ob=ob, base=base, results=results, name=name)
+    return dict(picture=_save(panels), panels=" | ".join(["base"] + list(results)), errors=errors)
+
+
+def pick(name):
+    """Apply one variant from the last sheet (or None to keep the base) and free the rest."""
+    if not _sheet:
+        return "no sheet"
+    ob, base, results = _sheet["ob"], _sheet["base"], _sheet["results"]
+    chosen = results.pop(name, None) if name else None
+    for mesh in results.values():
+        bpy.data.meshes.remove(mesh)
+    if chosen is not None:
+        ob.data = chosen
+        bpy.data.meshes.remove(base)
+        chosen.name = _sheet["name"]
+    else:
+        ob.data = base
+    _sheet.clear()
+    return "picked " + str(name)

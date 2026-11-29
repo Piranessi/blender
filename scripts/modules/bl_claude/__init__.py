@@ -19,6 +19,7 @@ FEATURES = (
     "branches",   # Try variants of a mesh in memory, keep the best.
     "hearing",    # Feed of what the user does, per stroke and per operator.
     "describe",   # Compact text descriptions of state and of Blender's own API.
+    "loop",       # Act, glance at a small picture, keep or undo.
 )
 
 _registered = []

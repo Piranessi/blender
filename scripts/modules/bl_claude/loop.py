@@ -162,7 +162,10 @@ def _shot(eye_dir, center, half, size, label=None):
     space.overlay.show_overlays = False
     # Shade so small forms read at thumbnail size: ridges lit, creases dark, soft shadow.
     shading, was = space.shading, {}
-    for key, value in (("light", 'STUDIO'), ("color_type", 'SINGLE'), ("single_color", (0.8, 0.8, 0.8)),
+    painted = any(o.type == 'MESH' and not o.hide_get() and o.data.color_attributes.get("Color")
+                  for o in bpy.context.view_layer.objects if o is not None)
+    for key, value in (("light", 'STUDIO'), ("color_type", 'VERTEX' if painted else 'SINGLE'),
+                       ("single_color", (0.8, 0.8, 0.8)),
                        ("show_cavity", True), ("cavity_type", 'BOTH'), ("cavity_ridge_factor", 1.2),
                        ("cavity_valley_factor", 1.4), ("curvature_ridge_factor", 1.2),
                        ("curvature_valley_factor", 1.4), ("show_shadows", True), ("shadow_intensity", 0.35)):
@@ -393,16 +396,12 @@ def _change_view(ob, before, after_mesh):
 
 
 def _restore(ob, before):
-    """Put the `before` mesh back onto the object and free what it replaces."""
-    if len(before.vertices) == len(ob.data.vertices):
-        ob.data.vertices.foreach_set("co", _co(before).ravel())
-        ob.data.update()
-        bpy.data.meshes.remove(before)
-    else:
-        old, name = ob.data, ob.data.name
-        ob.data = before
-        bpy.data.meshes.remove(old)
-        before.name = name
+    """Put the `before` mesh back onto the object (shape, colour, everything) and free what it replaces."""
+    old, name = ob.data, ob.data.name
+    ob.data = before
+    bpy.data.meshes.remove(old)
+    before.name = name
+    bpy.context.view_layer.update()
 
 
 def attempt(ob, action, label="", size=256, isolate=True, focus=None, radius=None, view=None):

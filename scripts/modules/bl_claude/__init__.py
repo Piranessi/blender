@@ -20,6 +20,7 @@ FEATURES = (
     "hearing",    # Feed of what the user does, per stroke and per operator.
     "describe",   # Compact text descriptions of state and of Blender's own API.
     "loop",       # Act, glance at a small picture, keep or undo.
+    "color",      # Colour from the photo onto the model, and a UV texture of it.
     "reference",  # Find openly licensed reference photos and show them beside the sculpt.
 )
 

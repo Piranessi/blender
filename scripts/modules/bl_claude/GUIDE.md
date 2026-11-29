@@ -7,7 +7,7 @@ You never reason about vertices and you never judge from numbers. Pictures decid
 
 ```python
 import bl_claude
-L, H, R = bl_claude.loop, bl_claude.hands, bl_claude.reference
+L, H, R, C = bl_claude.loop, bl_claude.hands, bl_claude.reference, bl_claude.color
 ```
 
 - `cb.build({"parts": [...]}, "Name", voxel=0.0012)` makes the block-out (see BRIDGE.md). Every part becomes a named region you can zoom on and aim tools at.
@@ -28,7 +28,12 @@ Warning: rebuilding the recipe drops sculpting wherever a part moved. Finish the
 
 **3. Forms.** The shapes that make it this animal and not a toy: muzzle planes, eye sockets and lids, ear cups, haunch and shoulder masses, paws with toes, where the tail joins. One feature per `L.attempt(...)`, zoomed with `focus="<part name>"` (before and after are both shown zoomed there). Anything you are unsure of goes on an `L.sheet({...})` of two or three variants.
 
-**4. Surface.** Fur, feathers, skin, wrinkles. Use `H.flow(...)`: one call lays dozens of strokes that follow a direction. Pass a list of parts as `region=` for one continuous coat (one part at a time leaves seams), and `coverage=3` to let the tool pick the stroke count. Soft (`Draw`) or wiry (`Draw Sharp`) depends on the animal: put both on a sheet. Fur runs from the nose backward and downward; start with the big masses, then the face with shorter, finer strokes. A sculpt with a bare smooth body is not finished.
+**4. Colour, then surface.** Shape plus colour is what reads as real; carved texture adds much less, and heavy carving wrecks the UVs. So colour first, with `C = bl_claude.color`:
+- `C.palette(photo, box=(x0, y0, x1, y1))` with the box on the animal (without it you get grass and sky), or `C.sample(photo, x, y)` for one spot.
+- `C.fill` the base coat, `C.gradient(..., by="facing")` for the pale belly, `C.speckle` to break the coat up (`stretch=(1, 3, 1)` for nose-to-tail streaks), `C.dab` for eyes, nose, ear and tail tips.
+- Colour goes through `L.attempt` and `L.sheet` like any other action, and `L.undo()` removes it.
+- `C.texture(ob)` at the end gives UVs, a texture image and a material.
+Then relief, lightly: `H.flow(...)` lays strokes that follow a direction. Pass a list of parts as `region=` for one continuous coat (one part at a time leaves seams), and `coverage=3` to let the tool pick the stroke count. Keep it shallow: it should catch the light, not look carved. A sculpt left in plain grey is not finished.
 
 ## Judging
 
@@ -44,7 +49,7 @@ Run `L.review(ob)`. It shows every side and a close-up of every part, each label
 
 1. the silhouette reads as the animal from front, side and back;
 2. no part is still a plain block-out primitive (tube legs, ball paws, cone ears);
-3. the surface has direction and texture everywhere, not just on the face;
+3. it is coloured from the photo everywhere, with a broken-up coat, not flat plastic;
 4. left and right match where they should;
 5. nothing looks worse zoomed in than it did zoomed out.
 

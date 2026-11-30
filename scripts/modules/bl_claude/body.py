@@ -120,6 +120,7 @@ def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.
     belly = {i: 0.0 for i in rods}                                       # Muscle radius carried on each rod.
     pad = {i: 0.0 for i in rods}                                         # Fat thickness on each rod.
     hub = {}                                                             # Muscle at the root for rods that start there.
+    size_of = {}                                                         # Pull needed on each rod, as one round muscle's radius.
     demand = {}
     for _ in range(3):                                                   # Tissue adds mass, which adds demand: settle.
         soft = {i: 3.14 * length[i] * (belly[i] ** 2 * 1.2 * DENSITY["muscle"]
@@ -151,8 +152,9 @@ def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.
         hub = {}
         for i, (p, ch, _r) in rods.items():                              # The muscle for rod i lives on the rod before it.
             knob = frame.get("knobs", {}).get(p, 1.0)                     # Pulley wheel: more leverage, less pump.
-            r = muscle * 1.2 * (demand[i] / knob) ** (1.0 / 3.0)
+            r = muscle * 0.62 * (demand[i] / knob) ** (1.0 / 3.0)
             before = [j for j, (_p2, c2, _r2) in rods.items() if c2 == p]
+            size_of[i] = r
             if before:
                 belly[before[0]] = float(np.hypot(belly[before[0]], r))  # Several rods beyond: areas add.
             else:
@@ -185,29 +187,18 @@ def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.
         side = _unit(side)
         other = np.cross(axis, side)
         rm = belly[i]
-        if rm > r * 0.25:
-            for way, share in ((side, 1.0), (-side, 0.8), (other, 0.6), (-other, 0.6)):
-                against = 1.0 + 0.1 * max(float(-(way @ g)), 0.0)        # The side that works against gravity is bigger.
-                squeeze = 1.0
-                for j in below[i]:                                       # Fixed volume: shorter on the inside of a bend, so fatter.
-                    turn = _unit(nodes[rods[j][1]] - b) - axis
-                    squeeze = max(squeeze, 1.0 / np.sqrt(max(1.0 - 0.45 * float(turn @ way), 0.4)))
-                rr = rm * share * against * squeeze * 0.62
-                drop = g * rr * SAG["muscle"]
-                start = a + axis * length[i] * 0.06 + way * (r + rr * 0.35)
-                mid = a + axis * length[i] * 0.38 + way * (r + rr * 0.75) + drop
-                end = b + way * r * 0.6
-                parts.append(dict(name="muscle", shape="capsule", a=start, b=mid, r1=rr * 0.55, r2=rr, blend=rr * 0.5))
-                parts.append(dict(name="muscle", shape="capsule", a=mid, b=end, r1=rr, r2=max(rr * 0.22, r * 0.5),
-                                  blend=rr * 0.5))
-        if i in hub and hub[i] > r * 0.25:                                # Rods that start at the root: muscle around the joint.
-            rr = hub[i] * 0.8
-            parts.append(dict(name="muscle", shape="capsule", a=a + g * rr * SAG["muscle"],
-                              b=a + axis * length[i] * 0.45, r1=rr, r2=max(rr * 0.3, r), blend=rr * 0.5))
+        for j in below[i]:                                               # Straps on this rod that pull the next one.
+            parts.extend(_straps(nodes, rods[i], rods[j], size_of[j], g, frame.get("knobs", {}).get(ch, 1.0)))
+        if i in hub:                                                     # A rod that starts at the root is pulled from a neighbour there.
+            near = [k for k in rods if k != i and rods[k][0] == p]
+            if near:
+                q = max(near, key=lambda k: rods[k][2] * length[k])
+                back = (rods[q][1], rods[q][0], rods[q][2])              # Read that rod toward the root.
+                parts.extend(_straps(nodes, back, rods[i], hub[i], g, frame.get("knobs", {}).get(p, 1.0)))
         t = pad[i]
         if t > size * 0.0025:
             drop = g * t * SAG["fat"]
-            body_r = r + rm * 0.9
+            body_r = r + rm * 0.55
             parts.append(dict(name="fat", shape="capsule", a=a + axis * length[i] * 0.1 + drop,
                               b=a + axis * length[i] * 0.85 + drop, r1=body_r + t, r2=body_r * 0.8 + t * 0.6,
                               blend=t * 1.2))
@@ -227,6 +218,56 @@ def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.
                  muscle_mm={i: round(belly[i] * 1000, 1) for i in rods if belly[i] > 0},
                  fat_mm={i: round(pad[i] * 1000, 1) for i in rods if pad[i] > 0})
     return parts, facts
+
+
+def _strap(a, b, out, width, thick, name="muscle"):
+    """One flat strap from a to b: wide across, thin along `out`, tapering to both ends."""
+    from mathutils import Matrix
+    z = _unit(b - a)
+    y = _unit(out - (out @ z) * z)
+    x = np.cross(y, z)
+    rot = Matrix(np.stack([x, y, z], 1).tolist()).to_euler('XYZ')
+    return dict(name=name, shape="ellipsoid", at=(a + b) / 2, rot=[float(np.degrees(v)) for v in rot],
+                radii=np.array([width, thick, np.linalg.norm(b - a) / 2 * 1.04]), blend=thick * 1.2)
+
+
+def _straps(nodes, before, after, pull, g, knob=1.0, count=5):
+    """Flat straps anchored along the rod `before`, pulled tight over the joint onto the rod `after`.
+
+    Two layers that overlap and cross: a short deep one and a longer one over it, turned half a
+    step. Each is a straight line under tension, held off the joint by the pulley wheel there.
+    A strap that the pose has shortened is thicker (same volume)."""
+    pp, p, rq = before
+    _p, c, rr = after
+    A, J, C = nodes[pp], nodes[p], nodes[c]
+    axis, nxt = _unit(J - A), _unit(C - J)
+    lq, lr = float(np.linalg.norm(J - A)), float(np.linalg.norm(C - J))
+    ref = np.cross(axis, nxt)
+    ref = _unit(ref) if np.linalg.norm(ref) > 0.2 else _unit(np.cross(axis, [1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9
+                                                         else np.cross(axis, [0.0, 0.0, 1.0]))
+    other = np.cross(axis, ref)
+    area = 3.14 * pull * pull / (2 * count)                              # The pull, shared between all straps.
+    width = float(np.sqrt(area / (3.14 * 0.28)))
+    thick = 0.28 * width
+    wheel = max(rq, rr) * 1.45 * knob ** 0.5
+    out = []
+    for layer, (start, land, lift) in enumerate(((0.42, 0.14, 0.5), (0.08, 0.24, 1.6))):
+        for k in range(count):
+            turn = 2 * np.pi * (k + 0.5 * layer) / count
+            way = np.cos(turn) * ref + np.sin(turn) * other
+            way2 = _unit(way - (way @ nxt) * nxt)                        # The same side, seen from the next rod.
+            origin = A + axis * lq * start + way * (rq + thick * lift)
+            over = J + _unit(way + way2) * (wheel + thick * lift * 0.6)
+            landing = J + nxt * lr * land + way2 * (rr + thick * 0.4)
+            rest = lq * (1 - start) + lr * land
+            taut = float(np.linalg.norm(over - origin) + np.linalg.norm(landing - over))
+            fat_ = float(np.clip(np.sqrt(rest / max(taut, 1e-9)), 0.8, 1.5))
+            lean = 1.0 + 0.12 * max(float(-(way @ g)), 0.0)              # Working against gravity: a little more.
+            sag = g * thick * SAG["muscle"]
+            out.append(_strap(origin + sag, over, way, width * lean, thick * fat_ * lean))
+            out.append(dict(name="muscle", shape="capsule", a=over, b=landing, r1=thick * 0.55, r2=thick * 0.4,
+                            blend=thick))
+    return out
 
 
 def _is_below(below, i, f):

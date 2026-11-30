@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+bl_claude.body: a body grown from rules, not drawn from memory and not copied from a preset.
+
+There are no animals, no part names and no muscle names in here. The only input is a frame:
+
+    frame = {"nodes": {id: (x, y, z)},              joints, in metres, Z up
+             "rods":  [(id_a, id_b, radius)],       rigid pieces between joints
+             "root":  id,                           where the tree is counted from
+             "cores": [{"rod": i, "radii": (rx, ry, rz)}],   hollow cages hung off a rod
+             "knobs": {id: 1.5}}                    optional: a bigger pulley wheel at that joint
+
+Everything else follows from six rules (the user's, 2026-11-29):
+
+  1 scaffold  rigid rods joined at points; everything hangs off it
+  2 core      a hollow cage on the scaffold: big, but light for its size
+  3 muscle    goes where movement is. Each joint gets muscle in proportion to what it must move
+              or hold up: (mass beyond the joint) x (how far out that mass sits). The muscle sits on
+              the rod before the joint and thins toward the joint. A rod with nothing beyond it stays bare.
+              Bodies are hydraulic pulley systems: the muscle is a pump of fixed volume pulling a
+              cable over the joint, and the joint knob is the pulley wheel. So a bigger knob (more
+              leverage) needs less muscle, and a muscle on the inside of a bent joint, being
+              shorter, bulges. Muscles come in pairs either side of the rod, since a cable only pulls.
+  4 fat       settles where movement is least: thickest by the core, gone by the far ends
+  5 gravity   all soft tissue hangs from the scaffold; muscle sags a little, fat sags a lot
+  6 skin      one smooth wrap over all of it
+
+    grow(frame, "Name")                     -> the object; regions scaffold, core, muscle, fat
+    grow(frame, "Name", fat=1.5, muscle=0.7, gravity=(0, 0, -1))
+    layers("Name")                          -> colours the regions so you can see what the rules did
+
+symmetric(nodes, rods) mirrors a half-frame across x = 0 so you only write one side.
+"""
+
+import numpy as np
+
+DENSITY = dict(scaffold=1.8, muscle=1.06, fat=0.9, core=0.35)     # Relative; the core is mostly air and soft organs.
+SAG = dict(muscle=0.08, fat=0.55, core=0.25)                      # How far each hangs, as a share of its own thickness.
+
+
+def symmetric(nodes, rods, cores=()):
+    """Mirror a half-frame across x = 0. Nodes with x != 0 get a twin (id, "m"); rods and cores follow."""
+    out_n, twin = {}, {}
+    for k, p in nodes.items():
+        out_n[k] = tuple(p)
+        if abs(p[0]) > 1e-9:
+            twin[k] = (k, "m")
+            out_n[twin[k]] = (-p[0], p[1], p[2])
+    out_r, index = [], {}
+    for i, (a, b, r) in enumerate(rods):
+        index[i] = len(out_r)
+        out_r.append((a, b, r))
+        if a in twin or b in twin:
+            out_r.append((twin.get(a, a), twin.get(b, b), r))
+    return dict(nodes=out_n, rods=out_r, cores=[dict(c, rod=index[c["rod"]]) for c in cores])
+
+
+def _unit(v):
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-12 else np.array([0.0, 0.0, 1.0])
+
+
+def _tree(frame):
+    """Orient every rod away from the root. Returns rods as (parent node, child node, radius) and children lists."""
+    nodes = {k: np.array(p, float) for k, p in frame["nodes"].items()}
+    link = {k: [] for k in nodes}
+    for i, (a, b, r) in enumerate(frame["rods"]):
+        link[a].append((b, i))
+        link[b].append((a, i))
+    order, seen, rods = [frame["root"]], {frame["root"]}, {}
+    for n in order:
+        for m, i in link[n]:
+            if m not in seen:
+                seen.add(m)
+                order.append(m)
+                rods[i] = (n, m, float(frame["rods"][i][2]))
+    below = {i: [j for j, (p, _c, _r) in rods.items() if p == c] for i, (_p, c, _r) in rods.items()}
+    return nodes, rods, below
+
+
+def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.0, 0.0)):
+    """Work out every tissue from the frame. Returns a list of recipe parts and the numbers behind them."""
+    nodes, rods, below = _tree(frame)
+    g = _unit(np.array(gravity, float))
+    fwd = np.array(forward, float)
+    size = float(np.ptp(np.array(list(nodes.values())), 0).max())
+    length = {i: float(np.linalg.norm(nodes[c] - nodes[p])) for i, (p, c, _r) in rods.items()}
+    cores = [dict(c) for c in frame.get("cores", ())]
+    for c in cores:
+        p, ch, r = rods[c["rod"]]
+        rad = np.array(c["radii"], float)
+        mid = (nodes[p] + nodes[ch]) / 2
+        axis = _unit(nodes[ch] - nodes[p])
+        down = g - (g @ axis) * axis                                     # A level rod: the cage hangs under it.
+        ahead = fwd - (fwd @ axis) * axis                                # An upright rod: it sits in front of it.
+        lean = float(np.linalg.norm(down))
+        c["at"] = (mid + _unit(down) * float(abs(rad @ np.abs(_unit(down)))) * 0.55 * lean
+                   + _unit(ahead) * float(abs(rad @ np.abs(_unit(ahead)))) * 0.35 * (1 - lean)
+                   + g * float(abs(rad @ np.abs(g))) * SAG["core"] * 0.5 + np.array(c.get("offset", (0, 0, 0)), float))
+        c["rad"] = rad
+        c["mass"] = 4.19 * rad.prod() * DENSITY["core"]
+
+    # How far each rod is from a core, along the scaffold (for fat) and how near the ground it is (for load).
+    dist = {i: np.inf for i in rods}
+    for c in cores:
+        dist[c["rod"]] = 0.0
+    for _ in range(len(rods)):
+        for i, (p, ch, _r) in rods.items():
+            for j, (p2, c2, _r2) in rods.items():
+                if i != j and len({p, ch} & {p2, c2}):
+                    dist[i] = min(dist[i], dist[j] + (length[i] + length[j]) / 2)
+    if not cores:
+        dist = {i: 0.0 for i in rods}
+
+    height = {k: float(-(v @ g)) for k, v in nodes.items()}
+    floor = min(height.values())
+    feet = [i for i in rods if not below[i] and height[rods[i][1]] - floor < 0.04 * size]
+
+    mass = {i: 3.14 * rods[i][2] ** 2 * length[i] * DENSITY["scaffold"] for i in rods}
+    belly = {i: 0.0 for i in rods}                                       # Muscle radius carried on each rod.
+    pad = {i: 0.0 for i in rods}                                         # Fat thickness on each rod.
+    hub = {}                                                             # Muscle at the root for rods that start there.
+    demand = {}
+    for _ in range(3):                                                   # Tissue adds mass, which adds demand: settle.
+        soft = {i: 3.14 * length[i] * (belly[i] ** 2 * 1.2 * DENSITY["muscle"]
+                                       + ((rods[i][2] + belly[i] + pad[i]) ** 2 - (rods[i][2] + belly[i]) ** 2)
+                                       * DENSITY["fat"]) for i in rods}
+        own = {i: mass[i] + soft[i] + sum(c["mass"] for c in cores if c["rod"] == i) for i in rods}
+
+        def beyond(i):                                                   # Mass and balance point of rod i and all past it.
+            p, ch, _r = rods[i]
+            m, at = own[i], (nodes[p] + nodes[ch]) / 2 * own[i]
+            for j in below[i]:
+                mj, cj = beyond(j)
+                m, at = m + mj, at + cj * mj
+            return m, at / m
+
+        total = sum(own.values())
+        for i, (p, ch, _r) in rods.items():
+            m, at = beyond(i)
+            arm = at - nodes[p]
+            swing = m * (0.35 * np.linalg.norm(arm) + np.linalg.norm(arm - (arm @ g) * g))
+            carry = 0.0
+            if feet:                                                     # A rod on the way to the ground holds up the rest.
+                under = [f for f in feet if f == i or _is_below(below, i, f)]
+                if under:
+                    carry = (total - m) * len(under) / len(feet) * 0.3 * length[i]
+            demand[i] = swing + carry
+        for i in rods:
+            belly[i] = 0.0
+        hub = {}
+        for i, (p, ch, _r) in rods.items():                              # The muscle for rod i lives on the rod before it.
+            knob = frame.get("knobs", {}).get(p, 1.0)                     # Pulley wheel: more leverage, less pump.
+            r = muscle * 1.2 * (demand[i] / knob) ** (1.0 / 3.0)
+            before = [j for j, (_p2, c2, _r2) in rods.items() if c2 == p]
+            if before:
+                belly[before[0]] = float(np.hypot(belly[before[0]], r))  # Several rods beyond: areas add.
+            else:
+                hub[i] = r
+        reach = max(size * 0.28, 1e-6)
+        for i in rods:
+            still = 1.0 / (1.0 + 3.0 * belly[i] / max(size * 0.05, 1e-6))  # Little muscle here means little movement.
+            pad[i] = fat * size * 0.011 * np.exp(-dist[i] / reach) * (0.4 + 0.6 * still) if below[i] or dist[i] == 0 else 0.0
+
+    parts = []
+    for i, (p, ch, r) in rods.items():
+        a, b = nodes[p], nodes[ch]
+        parts.append(dict(name="scaffold", shape="capsule", a=a, b=b, r1=r * 1.15, r2=r, blend=r * 0.6))
+    joined = {}
+    for i, (p, ch, r) in rods.items():
+        for n in (p, ch):
+            joined.setdefault(n, []).append(r)
+    for n, rr in joined.items():                                         # The pulley wheel at every joint.
+        if len(rr) > 1:
+            parts.append(dict(name="scaffold", shape="sphere", at=nodes[n],
+                              r=max(rr) * 1.45 * frame.get("knobs", {}).get(n, 1.0) ** 0.5, blend=max(rr) * 0.6))
+    for c in cores:
+        parts.append(dict(name="core", shape="ellipsoid", at=c["at"], radii=c["rad"], blend=size * 0.02))
+    for i, (p, ch, r) in rods.items():
+        a, b = nodes[p], nodes[ch]
+        axis = _unit(b - a)
+        side = fwd - (fwd @ axis) * axis                                 # Movement is mostly fore and aft...
+        if np.linalg.norm(side) < 0.3:
+            side = -g - (-g @ axis) * axis                               # ...or up and down, for rods pointing forward.
+        side = _unit(side)
+        other = np.cross(axis, side)
+        rm = belly[i]
+        if rm > r * 0.25:
+            for way, share in ((side, 1.0), (-side, 0.8), (other, 0.6), (-other, 0.6)):
+                against = 1.0 + 0.1 * max(float(-(way @ g)), 0.0)        # The side that works against gravity is bigger.
+                squeeze = 1.0
+                for j in below[i]:                                       # Fixed volume: shorter on the inside of a bend, so fatter.
+                    turn = _unit(nodes[rods[j][1]] - b) - axis
+                    squeeze = max(squeeze, 1.0 / np.sqrt(max(1.0 - 0.45 * float(turn @ way), 0.4)))
+                rr = rm * share * against * squeeze * 0.62
+                drop = g * rr * SAG["muscle"]
+                start = a + axis * length[i] * 0.06 + way * (r + rr * 0.35)
+                mid = a + axis * length[i] * 0.38 + way * (r + rr * 0.75) + drop
+                end = b + way * r * 0.6
+                parts.append(dict(name="muscle", shape="capsule", a=start, b=mid, r1=rr * 0.55, r2=rr, blend=rr * 0.5))
+                parts.append(dict(name="muscle", shape="capsule", a=mid, b=end, r1=rr, r2=max(rr * 0.22, r * 0.5),
+                                  blend=rr * 0.5))
+        if i in hub and hub[i] > r * 0.25:                                # Rods that start at the root: muscle around the joint.
+            rr = hub[i] * 0.8
+            parts.append(dict(name="muscle", shape="capsule", a=a + g * rr * SAG["muscle"],
+                              b=a + axis * length[i] * 0.45, r1=rr, r2=max(rr * 0.3, r), blend=rr * 0.5))
+        t = pad[i]
+        if t > size * 0.0025:
+            drop = g * t * SAG["fat"]
+            body_r = r + rm * 0.9
+            parts.append(dict(name="fat", shape="capsule", a=a + axis * length[i] * 0.1 + drop,
+                              b=a + axis * length[i] * 0.85 + drop, r1=body_r + t, r2=body_r * 0.8 + t * 0.6,
+                              blend=t * 1.2))
+    for c in cores:
+        t = fat * size * 0.012
+        if t > 1e-6:
+            hang = float(abs(c["rad"] @ np.abs(g)))
+            parts.append(dict(name="fat", shape="ellipsoid", at=c["at"] + g * (t * SAG["fat"] + hang * 0.22 * fat),
+                              radii=c["rad"] * (0.8 + 0.08 * fat) + t * 0.5, blend=size * 0.03))
+    for q in parts:                                                      # Plain lists for the recipe.
+        for k, v in list(q.items()):
+            if isinstance(v, np.ndarray):
+                q[k] = [float(x) for x in v]
+            elif isinstance(v, (np.floating, float)):
+                q[k] = float(v)
+    facts = dict(size=size, feet=len(feet), rods=len(rods),
+                 muscle_mm={i: round(belly[i] * 1000, 1) for i in rods if belly[i] > 0},
+                 fat_mm={i: round(pad[i] * 1000, 1) for i in rods if pad[i] > 0})
+    return parts, facts
+
+
+def _is_below(below, i, f):
+    return any(j == f or _is_below(below, j, f) for j in below[i])
+
+
+def grow(frame, name="Body", voxel=None, skin=1.0, **rules):
+    """Grow a body on a frame. rules: muscle=, fat= (1.0 is average), gravity=, forward=.
+    skin is how tightly the wrap follows what is under it (lower: tighter, shows more)."""
+    import claude_bridge as cb
+    parts, facts = plan(frame, **rules)
+    size = facts["size"]
+    out = cb.build({"voxel": voxel or size / 260, "blend": size * 0.012 * skin, "parts": parts}, name)
+    out["facts"] = facts
+    return out
+
+
+def layers(ob, scaffold="#e8e2d0", core="#b9a5c9", muscle="#b0403a", fat="#e9cf7a"):
+    """Colour each tissue so the picture shows what the rules put where."""
+    from . import color, loop
+    ob = color._object(ob)
+    have = loop.parts(ob)
+    for name, c in (("scaffold", scaffold), ("core", core), ("muscle", muscle), ("fat", fat)):
+        if name in have:
+            color.fill(ob, c, region=name, soften=1)
+    return have

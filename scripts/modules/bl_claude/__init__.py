@@ -24,6 +24,7 @@ FEATURES = (
     "match",      # Compare the model's outline with the photo's, and pull it into line.
     "notes",      # What worked, kept between sessions.
     "reference",  # Find openly licensed reference photos and show them beside the sculpt.
+    "body",       # A body grown from six rules on a bare frame: scaffold, core, muscle, fat, gravity, skin.
     "bank",       # Reference pictures worth keeping: whole subjects and anatomy pieces, trusted or not.
     "genref",     # Turnaround sheets made to order (Gemini), for things no photo exists of.
     "hull",       # A whole body straight from a turnaround sheet: outline, depth, colour.

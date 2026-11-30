@@ -86,7 +86,7 @@ def _components(m):
     return lab
 
 
-_ORDER = {"humanoid": ("front", "side", "back"), "creature": ("side", "front", "top"),
+_ORDER = {"humanoid": ("front", "side", "back"), "piece": ("front", "side", "back", "top", "threequarter"), "creature": ("side", "front", "top"),
           "long": ("side", "top", "front")}
 
 

@@ -51,6 +51,12 @@ KINDS = {
                  "looking straight down with the head toward the top of the image. Neutral standing pose on "
                  "all four legs, neck and tail held out fairly straight, mouth closed, wings (if any) half "
                  "open and held up and back in the side view, spread flat in the top view."),
+    # One anatomy piece alone (a hand, a head, a foot, an ear, a wing), big, from five directions.
+    "piece": (("front", "side", "back", "top", "threequarter"),
+              "Five views of this ONE isolated piece in a single row, each large: FRONT, exact SIDE facing "
+              "left, BACK, TOP looking straight down, and a THREE-QUARTER view. Only the piece: cut off "
+              "cleanly and flat where it would join the rest of the body, nothing else attached. Neutral, "
+              "relaxed, fully open pose so no part of it hides another (fingers spread, mouth closed)."),
     "long": (("side", "top", "front"),
              "Three views: on the left two thirds, an exact SIDE profile facing left stacked above a TOP view "
              "looking straight down, both with the whole body stretched out in one gentle shallow wave from "
@@ -95,7 +101,24 @@ def _split(path, n):
     return out
 
 
-def sheet(name, description, kind="humanoid", timeout=300):
+def _why(began):
+    """Say why nothing came back, from the agent's own log (most often: the image quota is used up)."""
+    import re
+    for log in glob.glob(os.path.join(BRAIN, "*", ".system_generated", "logs", "transcript.jsonl")):
+        if os.path.getmtime(log) < began - 2:
+            continue
+        try:
+            text = open(log, errors="ignore").read()
+        except OSError:
+            continue
+        hit = re.search(r"quota will reset after ([0-9hms]+)", text)
+        if hit or "RESOURCE_EXHAUSTED" in text:
+            return "Gemini's image quota is used up%s. Do not retry until then; build from the bank meanwhile." % (
+                ", resets in " + hit.group(1) if hit else "")
+    return "run again, or check that `agy` is signed in"
+
+
+def sheet(name, description, kind="humanoid", timeout=300, part=None):
     """Ask for a turnaround sheet. Returns its path and the box of each view (for match and color)."""
     views, layout = KINDS[kind]
     slug = "".join(c if c.isalnum() else "_" for c in name.lower())
@@ -113,13 +136,51 @@ def sheet(name, description, kind="humanoid", timeout=300):
              if os.path.getmtime(p) >= began - 2 and p.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
     shutil.rmtree(work, ignore_errors=True)
     if not found:
-        raise RuntimeError("no image came back for %r; run again, or check that `agy` is signed in" % name)
+        raise RuntimeError("no image came back for %r: %s" % (name, _why(began)))
     src = max(found, key=os.path.getmtime)        # A later one is the generator's own cleaned-up retry.
     path = os.path.join(OUT, "%s-turnaround%s" % (slug, os.path.splitext(src)[1]))
     shutil.copyfile(src, path)
-    return dict(path=path, views=dict(zip(views, _split(path, len(views)))), kind=kind)
+    out = dict(path=path, kind=kind, views=list(views), conversation=os.path.basename(os.path.dirname(src)))
+    try:                                            # Every sheet goes into the bank, untrusted until it proves itself.
+        try:
+            from . import bank
+        except ImportError:
+            import bank
+        out["bank"] = bank.add(path, subject=name, part=part or "whole", kind="piece" if kind == "piece" else "sheet",
+                               views=views, prompt=description)["id"]
+    except Exception as ex:
+        out["bank"] = "not banked: %s" % ex
+    return out
+
+
+def depth(sheet, timeout=300):
+    """Ask for the depth picture of a sheet just made: same layout, white = nearest the viewer,
+    black = farthest. `sheet` is what sheet() returned. Experimental: check it lines up before use."""
+    slug = os.path.basename(sheet["path"]).split("-turnaround")[0]
+    stem = "%s_depth_%d" % (slug, os.getpid())
+    prompt = ("Generate exactly one more image, named %s. Take the turnaround sheet you just made and redraw "
+              "it as a DEPTH MAP: exactly the same views, same positions, same outlines, pixel for pixel. "
+              "Smooth greyscale only: for each view white is the surface nearest that view's camera and "
+              "dark grey the farthest, changing smoothly with distance, no lighting, no texture, no "
+              "outlines, no colour. Keep the same flat magenta background. Reply with only the saved path." % stem)
+    began = time.time()
+    with open(os.devnull) as null:
+        subprocess.run([AGY, "--mode", "accept-edits", "--conversation", sheet["conversation"], "--print-timeout",
+                        "%ds" % timeout, "-p", prompt], cwd=OUT, stdin=null, capture_output=True, text=True,
+                       timeout=timeout + 60)
+    found = [p for p in glob.glob(os.path.join(BRAIN, "*", slug + "*depth*.*"))
+             if os.path.getmtime(p) >= began - 2 and p.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+    if not found:
+        raise RuntimeError("no depth image came back")
+    src = max(found, key=os.path.getmtime)
+    path = os.path.join(OUT, "%s-depth%s" % (slug, os.path.splitext(src)[1]))
+    shutil.copyfile(src, path)
+    return path
 
 
 if __name__ == "__main__":
     import json
-    print(json.dumps(sheet(sys.argv[1], sys.argv[2], *(sys.argv[3:4]))))
+    made = sheet(sys.argv[1], sys.argv[2], *(sys.argv[3:4]), part=(sys.argv[4] if len(sys.argv) > 4 else None))
+    if len(sys.argv) > 5 and sys.argv[5] == "depth":
+        made["depth"] = depth(made)
+    print(json.dumps(made))

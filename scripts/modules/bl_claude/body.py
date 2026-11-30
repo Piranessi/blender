@@ -24,6 +24,8 @@ Everything else follows from six rules (the user's, 2026-11-29):
   4 fat       settles where movement is least: thickest by the core, gone by the far ends
   5 gravity   all soft tissue hangs from the scaffold; muscle sags a little, fat sags a lot
   6 skin      one smooth wrap over all of it
+  7 column    gravity curves the rods that carry the cages: an S standing on end, high over
+              the supports and low between them lying level (see settle)
 
     grow(frame, "Name")                     -> the object; regions scaffold, core, muscle, fat
     grow(frame, "Name", fat=1.5, muscle=0.7, gravity=(0, 0, -1))
@@ -78,8 +80,131 @@ def _tree(frame):
     return nodes, rods, below
 
 
-def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.0, 0.0)):
+def settle(frame, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.0, 0.0), curve=1.0, pieces=3):
+    """Let gravity curve the column: the run of rods that carries the cages. Returns a new frame.
+
+    Drawn straight, a column is wrong, because its load is never on its own line.
+      Standing on end (along gravity): the cages hang in front of it, so to keep the weight over
+        the support it leans back behind each cage and comes forward between them: an S, with as
+        many bends as there are cages.
+      Lying level (across gravity): it is a loaded line held up at the places legs meet it. It
+        stays high over each support, hangs lowest between them, and the free ends past the last
+        support droop: high to low.
+    A column that turns from level to upright gets each rule in proportion. Whatever hangs off
+    the column moves with the point it hangs from. Each column rod becomes `pieces` shorter rods."""
+    cores = list(frame.get("cores", ()))
+    rods = list(frame["rods"])
+    if not curve or not cores:
+        return frame
+    g, fwd = _unit(np.array(gravity, float)), np.array(forward, float)
+    nodes = {k: np.array(v, float) for k, v in frame["nodes"].items()}
+    caged = {c["rod"] for c in cores}
+    keep = set(range(len(rods)))
+    while True:                                                          # Strip every branch that carries no cage.
+        deg = {}
+        for i in keep:
+            for n in rods[i][:2]:
+                deg[n] = deg.get(n, 0) + 1
+        loose = [i for i in keep if i not in caged and (deg[rods[i][0]] == 1 or deg[rods[i][1]] == 1)]
+        if not loose:
+            break
+        keep -= set(loose)
+    if not keep or max(deg.values()) > 2:
+        return frame                                                     # Not one line: leave it as drawn.
+    ends = [n for n, d in deg.items() if d == 1]
+    if len(ends) != 2:
+        return frame
+    path, line, left = [ends[0]], [], set(keep)
+    while left:
+        i = next(i for i in left if path[-1] in rods[i][:2])
+        left.discard(i)
+        line.append(i)
+        path.append(rods[i][1] if rods[i][0] == path[-1] else rods[i][0])
+    at = np.array([nodes[n] for n in path])
+    run = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(at, axis=0), axis=1))])
+    total = float(run[-1])
+    cage_at = sorted((run[k] + run[k + 1]) / 2 for k, i in enumerate(line) if i in caged)
+    xs, ys = [0.0], [0.0]                                                # Back behind each cage, forward between.
+    for k, c in enumerate(cage_at):
+        if k:
+            xs.append((cage_at[k - 1] + c) / 2)
+            ys.append(-1.0)
+        xs.append(c)
+        ys.append(1.0)
+    xs.append(total)
+    ys.append(0.0)
+
+    def wave(u):
+        k = int(np.clip(np.searchsorted(xs, u) - 1, 0, len(xs) - 2))
+        t = (u - xs[k]) / max(xs[k + 1] - xs[k], 1e-9)
+        return ys[k] + (ys[k + 1] - ys[k]) * (1 - np.cos(np.pi * float(np.clip(t, 0, 1)))) / 2
+
+    height = {k: float(-(v @ g)) for k, v in nodes.items()}              # Where the ground holds the column up.
+    floor, size = min(height.values()), float(np.ptp(np.array(list(nodes.values())), 0).max())
+    link = {n: [] for n in nodes}
+    for i, (a, b, _r) in enumerate(rods):
+        if i not in keep:
+            link[a].append(b)
+            link[b].append(a)
+    hangs = {}                                                           # Off-column node -> the column node it hangs from.
+    held = []
+    for k, n in enumerate(path):
+        seen, todo = set(), [n]
+        while todo:
+            m = todo.pop()
+            for q in link[m]:
+                if q not in seen and q not in path:
+                    seen.add(q)
+                    hangs[q] = k
+                    todo.append(q)
+        if any(height[q] - floor < 0.04 * size for q in seen):
+            held.append(run[k])
+
+    def hang(u):
+        if not held:
+            return 0.0
+        if u <= held[0]:
+            return 0.10 * (held[0] - u) ** 2 / max(held[0], 1e-9)
+        if u >= held[-1]:
+            return 0.10 * (u - held[-1]) ** 2 / max(total - held[-1], 1e-9)
+        k = int(np.searchsorted(held, u)) - 1
+        a, b = held[k], held[k + 1]
+        t = (u - a) / max(b - a, 1e-9)
+        return 0.07 * (b - a) * 4 * t * (1 - t) * (1.0 if any(a < c < b for c in cage_at) else 0.4)
+
+    def moved(u, tangent):
+        lean = float(np.linalg.norm(g - (g @ tangent) * tangent))        # 1 lying level, 0 standing on end.
+        back = -(fwd - (fwd @ tangent) * tangent)
+        back = back / np.linalg.norm(back) if np.linalg.norm(back) > 0.2 else np.zeros(3)
+        return curve * (back * 0.035 * total * wave(u) * (1 - lean) + g * hang(u) * lean)
+
+    shift = []
+    for k in range(len(path)):
+        shift.append(moved(run[k], _unit(at[min(k + 1, len(path) - 1)] - at[max(k - 1, 0)])))
+    out_n = {n: tuple(nodes[n] + (shift[path.index(n)] if n in path else shift[hangs[n]] if n in hangs else 0))
+             for n in nodes}
+    out_r, where = [], {}
+    for i, (a, b, r) in enumerate(rods):
+        if i not in keep:
+            where[i] = len(out_r)
+            out_r.append((a, b, r))
+            continue
+        k = line.index(i)
+        tangent = _unit(at[k + 1] - at[k])
+        ids = [path[k]]
+        for j in range(1, pieces):
+            f = j / pieces
+            ids.append(("c", k, j))
+            out_n[ids[-1]] = tuple(at[k] + (at[k + 1] - at[k]) * f + moved(run[k] + (run[k + 1] - run[k]) * f, tangent))
+        ids.append(path[k + 1])
+        where[i] = len(out_r) + pieces // 2                              # The cage hangs from the middle piece.
+        out_r.extend((ids[j], ids[j + 1], r) for j in range(pieces))
+    return dict(frame, nodes=out_n, rods=out_r, cores=[dict(c, rod=where[c["rod"]]) for c in cores])
+
+
+def plan(frame, muscle=1.0, fat=1.0, gravity=(0.0, 0.0, -1.0), forward=(0.0, -1.0, 0.0), curve=1.0):
     """Work out every tissue from the frame. Returns a list of recipe parts and the numbers behind them."""
+    frame = settle(frame, gravity, forward, curve)
     nodes, rods, below = _tree(frame)
     g = _unit(np.array(gravity, float))
     fwd = np.array(forward, float)
@@ -297,7 +422,7 @@ def _is_below(below, i, f):
 
 
 def grow(frame, name="Body", voxel=None, skin=1.0, **rules):
-    """Grow a body on a frame. rules: muscle=, fat= (1.0 is average), gravity=, forward=.
+    """Grow a body on a frame. rules: muscle=, fat= (1.0 is average), curve= (how far gravity bends the column; 0 leaves it as drawn), gravity=, forward=.
     skin is how tightly the wrap follows what is under it (lower: tighter, shows more)."""
     import claude_bridge as cb
     parts, facts = plan(frame, **rules)

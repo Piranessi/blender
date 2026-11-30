@@ -231,40 +231,62 @@ def _strap(a, b, out, width, thick, name="muscle"):
                 radii=np.array([width, thick, np.linalg.norm(b - a) / 2 * 1.04]), blend=thick * 1.2)
 
 
-def _straps(nodes, before, after, pull, g, knob=1.0, count=5):
-    """Flat straps anchored along the rod `before`, pulled tight over the joint onto the rod `after`.
+def _turn(v, axis, angle):
+    """v turned about axis (v is across the axis)."""
+    return v * np.cos(angle) + np.cross(axis, v) * np.sin(angle)
 
-    Two layers that overlap and cross: a short deep one and a longer one over it, turned half a
-    step. Each is a straight line under tension, held off the joint by the pulley wheel there.
-    A strap that the pose has shortened is thicker (same volume)."""
+
+def _straps(nodes, before, after, pull, g, knob=1.0, twist=0.6):
+    """Flat straps anchored on the rod `before`, pulled tight over the joint onto the rod `after`,
+    grouped by what they do.
+
+    Groups, by where the pull is needed: the holders (the side that keeps the next rod from
+    falling or the joint from folding: half of all the muscle), the folders opposite them (a
+    quarter), and one steadier on each flank. Within a group the straps lie side by side,
+    overlapping, alternately short-and-deep and long-and-over. Every strap starts part of a turn
+    (`twist`, radians) round the bone from where it lands, so it winds a little on the way; the two
+    sides of a body wind in mirror image. A strap the pose has shortened is thicker (same volume)."""
     pp, p, rq = before
     _p, c, rr = after
     A, J, C = nodes[pp], nodes[p], nodes[c]
     axis, nxt = _unit(J - A), _unit(C - J)
     lq, lr = float(np.linalg.norm(J - A)), float(np.linalg.norm(C - J))
-    ref = np.cross(axis, nxt)
-    ref = _unit(ref) if np.linalg.norm(ref) > 0.2 else _unit(np.cross(axis, [1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9
-                                                         else np.cross(axis, [0.0, 0.0, 1.0]))
-    other = np.cross(axis, ref)
-    area = 3.14 * pull * pull / (2 * count)                              # The pull, shared between all straps.
-    width = float(np.sqrt(area / (3.14 * 0.28)))
-    thick = 0.28 * width
+    across = lambda v: v - (v @ axis) * axis
+    hold = across(-g) + across(axis - nxt)                               # Up, and the outside of the bend.
+    if np.linalg.norm(hold) < 0.15:
+        up = -g - (-g @ nxt) * nxt
+        hold = across(up)
+    if np.linalg.norm(hold) < 0.15:
+        hold = np.cross(axis, [1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.cross(axis, [0.0, 0.0, 1.0])
+    hold = _unit(hold)
+    flank = np.cross(axis, hold)
+    hand = -1.0 if J[0] < -1e-6 else 1.0                                 # Mirror the winding across the body.
+    total = 3.14 * pull * pull * 0.8
     wheel = max(rq, rr) * 1.45 * knob ** 0.5
     out = []
-    for layer, (start, land, lift) in enumerate(((0.42, 0.14, 0.5), (0.08, 0.24, 1.6))):
-        for k in range(count):
-            turn = 2 * np.pi * (k + 0.5 * layer) / count
-            way = np.cos(turn) * ref + np.sin(turn) * other
+    for way0, share, n in ((hold, 0.5, 3), (-hold, 0.26, 2), (flank, 0.12, 1), (-flank, 0.12, 1)):
+        area = total * share / n
+        width = float(np.sqrt(area / (3.14 * 0.22)))
+        thick = 0.22 * width
+        step = min(1.5 * width / max(rq + thick, 1e-9), 0.7)             # Side by side, overlapping.
+        for k in range(n):
+            start, land, lift = ((0.08, 0.26, 1.5), (0.36, 0.14, 0.5))[k % 2]
+            way = _turn(way0, axis, (k - (n - 1) / 2) * step)
             way2 = _unit(way - (way @ nxt) * nxt)                        # The same side, seen from the next rod.
-            origin = A + axis * lq * start + way * (rq + thick * lift)
             over = J + _unit(way + way2) * (wheel + thick * lift * 0.6)
             landing = J + nxt * lr * land + way2 * (rr + thick * 0.4)
+            pts = []                                                     # The belly's path round the bone.
+            for f in (0.0, 1 / 3, 2 / 3):
+                w = _turn(way, axis, hand * twist * (1 - f))
+                bulge = thick * (lift + 0.5 * np.sin(np.pi * f))
+                pts.append((A + axis * lq * (start + (0.96 - start) * f) + w * (rq + bulge), w))
+            pts.append((over, way))
             rest = lq * (1 - start) + lr * land
-            taut = float(np.linalg.norm(over - origin) + np.linalg.norm(landing - over))
+            taut = float(sum(np.linalg.norm(pts[i + 1][0] - pts[i][0]) for i in range(3)) + np.linalg.norm(landing - over))
             fat_ = float(np.clip(np.sqrt(rest / max(taut, 1e-9)), 0.8, 1.5))
-            lean = 1.0 + 0.12 * max(float(-(way @ g)), 0.0)              # Working against gravity: a little more.
             sag = g * thick * SAG["muscle"]
-            out.append(_strap(origin + sag, over, way, width * lean, thick * fat_ * lean))
+            for i in (0, 1):                                             # Two overlapping pieces follow the curve.
+                out.append(_strap(pts[i][0] + sag, pts[i + 2][0] + sag * (1 - i), pts[i + 1][1], width, thick * fat_))
             out.append(dict(name="muscle", shape="capsule", a=over, b=landing, r1=thick * 0.55, r2=thick * 0.4,
                             blend=thick))
     return out
